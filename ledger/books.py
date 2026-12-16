@@ -1,0 +1,573 @@
+"""Business logic from gnucash_business_reports, rebuilt on a read-only data layer.
+
+Differences from the original GnuCash_Data_Analysis class:
+  * no pd_db_wrangler, no SQLAlchemy: queries run through core.gnucash_db
+    (read-only, bound parameters only)
+  * no files written to disk (the old code dropped CSVs in the data dir)
+  * no mutable self.year: the reporting year is an argument, so one Books
+    object can safely serve many browser sessions at once
+  * account-code rules (301c, 133, 146, ...) come from Settings, not literals
+  * results are cached until the book file changes
+"""
+from __future__ import annotations
+
+import threading
+import tomllib
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+
+from core.formatting import money
+from core.gnucash_db import GnuCashDB, in_clause
+from ledger.settings import Settings
+
+# GnuCash timestamps are not uniform: some rows are "2025-03-01 10:59:00", others carry
+# fractional seconds ("...:00.000000"). ISO8601 parsing accepts both; unparseable values
+# become NaT instead of stopping the report.
+_ISO = {"format": "ISO8601", "errors": "coerce"}
+_POST_DATE = _ISO
+CASH_TYPES = ("RECEIVABLE", "PAYABLE", "BANK", "CREDIT", "CASH")
+
+
+def filter_by_year(df: pd.DataFrame, column: str, year: int, upto: bool = False) -> pd.DataFrame:
+    """year == 0 means "all years". upto=True keeps everything through that year."""
+    if not year or year <= 0:
+        return df
+    years = df[column].dt.year
+    return (df[years <= year] if upto else df[years == year]).copy()
+
+
+def add_descriptor_column(df, column_to_match, strings, new_column="crop", initial_value=None):
+    if initial_value is not None:
+        df[new_column] = initial_value
+    elif new_column not in df.columns:
+        df[new_column] = pd.Series([None] * len(df), index=df.index, dtype="object")
+    for match in strings:
+        df.loc[df[column_to_match].astype("string").str.contains(match, regex=False, na=False), new_column] = match
+    return df
+
+
+class Books:
+    def __init__(self, db: GnuCashDB, settings: Settings):
+        self.db = db
+        self.s = settings
+        self._cache: dict = {}
+        self._version = None
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------------ cache
+    def _memo(self, key, build: Callable[[], pd.DataFrame]) -> pd.DataFrame:
+        with self._lock:
+            version = self.db.version()
+            if version != self._version:
+                self._cache.clear()
+                self._version = version
+            if key not in self._cache:
+                self._cache[key] = build()
+            return self._cache[key].copy()
+
+    def locked_by(self) -> list[str]:
+        lock = self.db.lock_holders()
+        return lock["Hostname"].tolist() if "Hostname" in lock else []
+
+    def years(self) -> list[int]:
+        df = self.db.df("SELECT DISTINCT CAST(substr(post_date, 1, 4) AS INTEGER) AS y FROM transactions ORDER BY y DESC")
+        return [int(y) for y in df["y"].dropna() if y > 1900]
+
+    # --------------------------------------------------------------- accounts
+    def accounts(self) -> pd.DataFrame:
+        """Account table indexed by guid, with parent chain, finpack category, crop."""
+        def build():
+            df = self.db.df_from_file("all_accounts.sql")
+            names = dict(zip(df["guid"], df["name"]))
+            parents = dict(zip(df["guid"], df["parent_guid"]))
+
+            def chain(guid: str) -> str:
+                out, seen = [], set()
+                cur = parents.get(guid)
+                while isinstance(cur, str) and cur and cur not in seen:
+                    seen.add(cur)
+                    if cur in names:
+                        out.append(str(names[cur]))
+                    cur = parents.get(cur)
+                return ">".join(out)
+
+            def level(path: str, n: int) -> str:
+                parts = path.split(">")
+                return parts[len(parts) - n] if len(parts) > n - 1 else ""
+
+            df["parent_accounts"] = df["guid"].map(chain)
+            df["finpack_account"] = df["parent_accounts"].map(lambda p: level(p, 4))
+            blank = df["finpack_account"] == ""
+            df.loc[blank, "finpack_account"] = df.loc[blank, "name"]
+            df = add_descriptor_column(df, "parent_accounts", self.s.crops, initial_value="General")
+            df = add_descriptor_column(df, "name", self.s.crops)
+            return df.set_index("guid", drop=True)
+
+        return self._memo("accounts", build)
+
+    # ----------------------------------------------------------------- prices
+    def prices(self) -> pd.DataFrame:
+        def build():
+            df = self.db.df_from_file("prices.sql", parse_dates={"date": _ISO})
+            return df.loc[:, ~df.columns.duplicated()]   # prices.guid / commodities.guid collide
+        return self._memo("prices", build)
+
+    def commodity_bids(self, year: int = 0, how: str | None = "last") -> pd.DataFrame:
+        """Bid prices per commodity.
+
+        how="last": the latest bid dated through the end of `year` (for inventory value).
+        any other aggregation, e.g. "mean": only bids dated within `year` (for lease averages).
+        """
+        prices = filter_by_year(self.prices(), "date", year, upto=(how == "last"))
+        prices = prices.dropna(subset=["date", "value_num", "value_denom", "fullname"])
+        prices["cash"] = prices["value_num"] / prices["value_denom"]
+        bids = prices[prices["type"] == "bid"].sort_values("date")
+        keys = ["commodity_guid", "fullname", "currency_guid"]
+        if how is None:
+            return bids[keys + ["date", "cash"]].rename(columns={"fullname": "crop"}).reset_index(drop=True)
+        return (bids.groupby(keys)["cash"].agg(how).reset_index().rename(columns={"fullname": "crop"}))
+
+    # ----------------------------------------------------------- transactions
+    def invoices(self, year: int = 0) -> pd.DataFrame:
+        def build():
+            dates = {c: _ISO for c in ("date_posted", "date_opened", "entry_date", "due_date")}
+            return self.db.df_from_file("invoices_master.sql", parse_dates=dates)
+        df = self._memo("invoices", build).rename(columns={"post_txn": "tx_guid"})
+        return filter_by_year(df, "date_posted", year)
+
+    def fetch_transactions(self, types, inverse: bool = True, year: int = 0) -> pd.DataFrame:
+        """Splits touching accounts of the given types, indexed by (tx_guid, account_guid).
+
+        inverse=True  -> the OTHER side of every transaction in those accounts
+                         (amounts flipped: cash-basis view of money in / out).
+        inverse=False -> the accounts' own splits (used for grain inventory).
+        """
+        types = tuple(types)
+
+        def build():
+            frag, params = in_clause(types, "t")
+            column = "src.src_type" if inverse else "a.account_type"
+            query = self.db.sql("transactions_by_type.sql").replace(
+                "/*TYPE_FILTER*/", f"{column} IN {frag} AND"
+            )
+            tx = self.db.df(query, params, parse_dates={
+                "post_date": _POST_DATE, "enter_date": _ISO, "reconcile_date": _ISO})
+            for col in ("amt", "qty"):
+                tx[col] = pd.to_numeric(tx[col], errors="coerce")
+                if inverse:
+                    tx[col] = tx[col] * -1
+            return tx
+
+        tx = self._memo(("tx", types, inverse), build)
+        tx = tx.join(self.accounts()[["finpack_account", "parent_accounts"]], on="account_guid")
+
+        inv = (self.invoices(year).groupby(["tx_guid", "account_guid"]).sum(numeric_only=True))
+        tx = tx.set_index(["tx_guid", "account_guid"]).join(inv[["quantity"]])
+        numeric = tx.select_dtypes("number").columns
+        tx[numeric] = tx[numeric].fillna(0)
+        text = [c for c in tx.columns if c not in numeric and not pd.api.types.is_datetime64_any_dtype(tx[c])]
+        tx[text] = tx[text].fillna("")
+        return tx
+
+    def guids_of_types(self, types) -> list[str]:
+        acc = self.accounts()
+        return acc[acc["account_type"].isin(types)].index.tolist()
+
+    # ---------------------------------------------------------- balance sheet
+    def assets(self, year=0):
+        return filter_by_year(self.fetch_transactions(["ASSET"], True, year), "post_date", year, True)
+
+    def cash(self, year=0):
+        return filter_by_year(self.fetch_transactions(["BANK", "CASH", "RECEIVABLE"], True, year), "post_date", year, True)
+
+    def liabilities(self, year=0):
+        return filter_by_year(self.fetch_transactions(["LIABILITY", "CREDIT", "PAYABLE"], True, year), "post_date", year, True)
+
+    def stock(self, year=0):
+        return filter_by_year(self.fetch_transactions(["STOCK"], False, year), "post_date", year, True)
+
+    def grain_values(self, year=0, groupby=("commodity_guid",)) -> pd.DataFrame:
+        stock = self.stock(year)
+        stock = stock[~stock["src_name"].isin(self.s.grain_deduction_names)]
+        stock = add_descriptor_column(stock, "parent_accounts", self.s.crops)
+        grouped = stock.groupby(list(groupby)).sum(numeric_only=True)
+        bids = self.commodity_bids(year, how="last").set_index("commodity_guid")
+        df = grouped.join(bids)
+        df["balance_sheet_category"] = "Grain"
+        df["amt"] = df["qty"] * df["cash"]
+        return df.drop(columns=["quantity", "cash"], errors="ignore")
+
+    def balance_sheet_details(self, year=0) -> pd.DataFrame:
+        parts = []
+        for label, frame in (("Assets", self.assets(year)), ("Cash", self.cash(year)),
+                             ("Liabilities", self.liabilities(year))):
+            frame["balance_sheet_category"] = label
+            parts.append(frame)
+        return pd.concat(parts)
+
+    def balance_sheet(self, year=0) -> pd.DataFrame:
+        main = (self.balance_sheet_details(year).groupby("balance_sheet_category")[["amt", "qty"]].sum())
+        grain = self.grain_values(year).groupby("balance_sheet_category")[["amt", "qty"]].sum()
+        return pd.concat([main, grain])
+
+    def corporation_value(self, year=0) -> pd.DataFrame:
+        sheet = self.balance_sheet(year)
+        for key, pct in self.s.discounts.items():
+            if key in sheet.index and self.s.shares:
+                sheet.loc[key, "share_val"] = (pct / 100) * sheet.loc[key, "amt"] / self.s.shares
+        sheet.loc["Total"] = sheet.sum(numeric_only=True).to_list()
+        return sheet.drop(columns=["qty"])
+
+    # ------------------------------------------------------ cash-basis reports
+    def all_cash_transactions(self, year=0) -> pd.DataFrame:
+        return self.fetch_transactions(CASH_TYPES, True, year).reset_index().sort_values("post_date")
+
+    def cleaned_cash_transactions(self, year=0) -> pd.DataFrame:
+        """Cash transactions without account-to-account transfers or A/R, A/P payments."""
+        tx = self.all_cash_transactions(year).drop(columns="qty")
+        keep = ~tx["account_guid"].isin(self.guids_of_types(CASH_TYPES))
+        keep &= tx["split_action"] != "Payment"
+        return filter_by_year(tx[keep], "post_date", year)
+
+    def farm_cash_transactions(self, year=0) -> pd.DataFrame:
+        tx = self.cleaned_cash_transactions(year)
+        code = tx["account_code"].astype("string")
+        tx = tx[~code.isin(list(self.s.harvest_income_codes))].copy()   # harvest income is posted to inventory
+        code = tx["account_code"].astype("string")
+
+        masks = {r["prefix"]: code.str.startswith(r["prefix"], na=False) for r in self.s.inventory_reclass}
+        prepaid = pd.Series(False, index=tx.index)
+        for prefix in self.s.prepaid_prefixes:
+            prepaid |= code.str.startswith(prefix, na=False)
+        nonfarm = code.str.startswith(self.s.nonfarm_prefix, na=False)
+
+        any_inventory = pd.Series(False, index=tx.index)
+        for rule in self.s.inventory_reclass:
+            m = masks[rule["prefix"]]
+            tx.loc[m, "account_name"] = rule["name"]
+            tx.loc[m, "account_code"] = rule["income_code"]
+            any_inventory |= m
+        tx.loc[any_inventory, "account_type"] = "INCOME"
+        tx.loc[prepaid, "account_type"] = "EXPENSE"
+        tx.loc[nonfarm, "account_type"] = "NF EXPENSE"
+        return tx.sort_values(by=["account_code", "post_date"])
+
+    # Account types as they appear after farm_cash_transactions' reclassification -> report category
+    CATEGORIES = (("ASSET", "Assets"), ("LIABILITY", "Liabilities"), ("INCOME", "Income"),
+                  ("EXPENSE", "Expenses"), ("NF EXPENSE", "Non-farm expenses"), ("EQUITY", "Equity"))
+
+    def cash_transactions_with_subtotals(self, year=0) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Farm cash transactions grouped Category > Account, with a subtotal under every account and
+        a total under every category. Returns (detail, category_totals).
+
+        Amounts keep the cash-basis signs used everywhere else (money in positive, money out negative).
+        """
+        tx = self.farm_cash_transactions(year).copy()
+        tx["category"] = tx["account_type"].map(dict(self.CATEGORIES)).fillna("Other")
+        tx["post_date"] = tx["post_date"].dt.normalize()
+        rows, totals = [], []
+        for category in [c for _, c in self.CATEGORIES] + ["Other"]:
+            part = tx[tx["category"] == category]
+            if part.empty:
+                continue
+            part = part.sort_values(["account_code", "account_name", "post_date"])
+            for (code, name), group in part.groupby(["account_code", "account_name"], sort=False):
+                label = f"{code} {name}".strip()
+                for r in group.itertuples():
+                    rows.append({"Account": label, "Date": r.post_date, "Description": r.description,
+                                 "Memo": r.memo, "Amount": r.amt})
+                rows.append({"Account": f"Subtotal: {label}", "Date": pd.NaT, "Description": "", "Memo": "",
+                             "Amount": group["amt"].sum()})
+            rows.append({"Account": f"Total {category}", "Date": pd.NaT, "Description": "", "Memo": "",
+                         "Amount": part["amt"].sum()})
+            totals.append({"Category": category, "Amount": part["amt"].sum()})
+        detail = pd.DataFrame(rows, columns=["Account", "Date", "Description", "Memo", "Amount"])
+        detail["Date"] = pd.to_datetime(detail["Date"])
+        return detail, pd.DataFrame(totals, columns=["Category", "Amount"])
+
+    def monthly_income_expense(self, year: int) -> pd.DataFrame:
+        """Income, expenses (as a positive number) and net operating income for each month of `year`."""
+        tx = self.farm_cash_transactions(year)
+        tx = tx[tx["account_type"].isin(["INCOME", "EXPENSE"])]
+        by_month = (tx.assign(month=tx["post_date"].dt.strftime("%Y-%m"))
+                    .pivot_table(index="month", columns="account_type", values="amt", aggfunc="sum", fill_value=0.0))
+        months = [f"{year}-{m:02d}" for m in range(1, 13)] if year else list(by_month.index)
+        by_month = by_month.reindex(index=months, columns=["INCOME", "EXPENSE"], fill_value=0.0).fillna(0.0)
+        return pd.DataFrame({"month": months, "Income": by_month["INCOME"].values,
+                             "Expenses": by_month["EXPENSE"].abs().values,
+                             "Net operating income": (by_month["INCOME"] + by_month["EXPENSE"]).values})
+
+    def summary(self, groupby: list[str], year=0) -> pd.DataFrame:
+        return (self.farm_cash_transactions(year).sort_values("account_code")
+                .groupby(groupby).sum(numeric_only=True).reset_index())
+
+    def summary_by_account(self, year=0) -> pd.DataFrame:
+        df = self.summary(["account_code", "account_name"], year)
+        return df.rename(columns={"account_code": "Code", "account_name": "Account",
+                                  "amt": "Amount", "quantity": "Quantity"})[["Code", "Account", "Quantity", "Amount"]]
+
+    def summary_by_finpack_account(self, year=0) -> pd.DataFrame:
+        df = self.summary(["account_type", "finpack_account"], year)
+        return df.rename(columns={"account_type": "Type", "finpack_account": "Account",
+                                  "amt": "Amount", "quantity": "Quantity"})[["Type", "Account", "Quantity", "Amount"]]
+
+    def executive_summary(self, year=0) -> pd.DataFrame:
+        df = (self.farm_cash_transactions(year).groupby("account_type")[["amt"]].sum())
+        for needed in ("INCOME", "EXPENSE"):
+            if needed not in df.index:
+                df.loc[needed] = 0.0
+        df["order"] = 100
+        df.loc["INCOME", "order"] = 10
+        df.loc["EXPENSE", "order"] = 20
+        df.loc["OIBDA", "order"] = 30
+        df.loc["OIBDA", "amt"] = df.loc["INCOME", "amt"] + df.loc["EXPENSE", "amt"]
+        out = df.sort_values("order").iloc[:5].reset_index().drop(columns="order")
+        return out.rename(columns={"account_type": "Account", "amt": "Amount"})
+
+    def trend(self, func: Callable[[int], pd.DataFrame], year: int, years_back: int,
+              index_cols: list[str], trend_col: str) -> pd.DataFrame:
+        """Run func(year) for each of the last N years; columns are years."""
+        frames = []
+        for y in range(year - years_back + 1, year + 1):
+            df = func(y).copy()
+            df["year"] = y
+            frames.append(df.set_index(["year"] + index_cols))
+        return pd.pivot_table(pd.concat(frames), values=trend_col, index=index_cols, columns="year").fillna(0)
+
+    # ------------------------------------------------ tax / people (sensitive)
+    def vendors_1099(self, year: int) -> pd.DataFrame:
+        df = self.db.df_from_file("1099_vendors.sql", parse_dates={"post_date": _POST_DATE})
+        df = df[df["post_date"].dt.year == year].copy()
+        df["post_date"] = df["post_date"].dt.date
+        df = df.join(self.accounts()[["finpack_account", "parent_accounts"]], on="acct_guid")
+        keys = ["finpack_account", "vendor_name", "vendor_id", "addr_addr1", "addr_addr2", "addr_addr3"]
+        df[keys] = df[keys].fillna("")      # groupby would otherwise silently drop vendors with no address line 2/3
+        return df.groupby(keys)[["amt"]].sum().round(2).reset_index()
+
+    def wages(self, year: int) -> dict[str, pd.DataFrame]:
+        df = self.db.df_from_file("w-2_employees.sql", parse_dates={"post_date": _POST_DATE})
+        df = df[df["post_date"].dt.year == year].copy()
+        df["month"] = df["post_date"].dt.month
+        df["post_date"] = df["post_date"].dt.date
+        monthly = df.groupby(["month", "memo"])[["amt"]].sum().reset_index()
+        keys = ["code", "emp_id", "emp_name", "emp_addr1", "emp_addr2", "memo"]
+        df[keys] = df[keys].fillna("")
+        totals = df.groupby(keys)[["amt"]].sum().reset_index()
+        deposits = self.db.df_from_file("federal_labor_deposits.sql", parse_dates={"post_date": _POST_DATE})
+        deposits = deposits[deposits["post_date"].dt.year == year].copy()
+        deposits["post_date"] = deposits["post_date"].dt.date
+        return {"W-2 wage totals": totals, "Monthly withholding": monthly,
+                "Labor deposits": deposits, "Transactions": df}
+
+    def personal_business_expenses(self, year: int) -> pd.DataFrame:
+        df = self.db.df_from_file("personal_business_expenses.sql", parse_dates={"post_date": _POST_DATE})
+        df = df.dropna()
+        df = df[df["post_date"].dt.year == year].copy()
+        df["post_date"] = df["post_date"].dt.date
+        df["Deduct_Total"] = (df["Amt"] * df["Deduct_Percentage"] * 0.01).round(2)
+        return df
+
+    def personal_vendors_1099(self, year: int) -> pd.DataFrame:
+        df = self.db.df_from_file("1099_vendors_personal.sql", parse_dates={"post_date": _POST_DATE})
+        df = df[df["post_date"].dt.year == year]
+        return df.groupby("description")[["amt"]].sum().round(2).reset_index()
+
+    # ------------------------------------------------- acres, yields, leases
+    def _invoices_with_crop(self, year: int) -> pd.DataFrame:
+        return self.invoices(year).join(self.accounts()[["crop"]], on="account_guid")
+
+    def rented_acres(self, year: int) -> pd.DataFrame:
+        """Base cash rent per landowner and field (bill entries of the base-rent type)."""
+        inv = self._invoices_with_crop(year)
+        mask = inv["account_code"].isin(self.s.lease_rent_codes) & (inv["quantity_type"] == self.s.lease_base_action)
+        df = (inv[mask].groupby(["crop", "operation", "operation_id", "org_name"])[["quantity", "amt"]]
+              .sum().round(2).rename(columns={"quantity": "acres"}).reset_index())
+        df["base_rent"] = (df["amt"] / df["acres"].replace(0, np.nan)).round()   # whole dollars per acre, as before
+        return df
+
+    def planted_acres(self, year: int, include_operation_id: bool = False) -> pd.DataFrame:
+        keys = ["crop", "operation"] + (["operation_id"] if include_operation_id else [])
+        return self.rented_acres(year).groupby(keys)[["acres"]].sum().round(2).reset_index()
+
+    def production(self, year: int) -> pd.DataFrame:
+        """Bushels harvested per field, with acres and bushels per acre."""
+        inv = self._invoices_with_crop(year)
+        keys = ["crop", "operation", "operation_id"]
+        harvest = inv[inv["account_code"].isin(self.s.harvest_income_codes)]
+        prod = (harvest.groupby(keys)[["quantity"]].sum().round(2)
+                .rename(columns={"quantity": "total_bushels"}).reset_index())
+        prod = prod.merge(self.planted_acres(year, include_operation_id=True), on=keys, how="left")
+        prod["bu_per_acre"] = (prod["total_bushels"] / prod["acres"].replace(0, np.nan)).round(2)
+        return prod
+
+    def lease_terms(self, year: int) -> tuple[pd.DataFrame, list[str]]:
+        """Flexible-lease terms parsed from the TOML in each landowner's vendor notes.
+
+            [Vendor_Details]
+            Receive_1099 = true
+            Min = 150        # lowest total rent per acre (optional)
+            Max = 250        # highest total rent per acre (optional)
+            Corn = 33        # percent of crop revenue, one line per crop
+            Soybeans = 33
+        """
+        section = self.s.lease_terms_section
+        rows, warnings = [], []
+        pairs = self.invoices(year)[["operation_id", "org_notes"]].dropna().drop_duplicates()
+        for op_id, notes in pairs.itertuples(index=False):
+            if section not in str(notes):
+                continue
+            try:
+                block = tomllib.loads(str(notes)).get(section)
+            except tomllib.TOMLDecodeError:
+                warnings.append(f"Lease terms for field {op_id} could not be read (the vendor notes are not valid TOML).")
+                continue
+            if not isinstance(block, dict):
+                continue
+            for crop, pct in block.items():
+                if crop not in self.s.lease_reserved_keys and isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                    rows.append({"operation_id": op_id, "crop": crop, "percentage": float(pct),
+                                 "rent_min": block.get("Min"), "rent_max": block.get("Max")})
+        terms = pd.DataFrame(rows, columns=["operation_id", "crop", "percentage", "rent_min", "rent_max"])
+        for col in ("rent_min", "rent_max"):
+            terms[col] = pd.to_numeric(terms[col], errors="coerce")
+        return terms, warnings
+
+    def landowners(self) -> list[str]:
+        """Vendors whose notes contain lease terms."""
+        df = self.db.df("SELECT name FROM vendors WHERE notes LIKE :pat ORDER BY name",
+                        {"pat": f"%{self.s.lease_terms_section}%"})
+        return df["name"].tolist()
+
+    def _lease_frame(self, year: int) -> tuple[pd.DataFrame, list[tuple[str | None, str]]]:
+        """Every lease row with all intermediate numbers, plus warnings tagged with the landowner
+        they concern (None = not specific to one landowner)."""
+        terms, term_warnings = self.lease_terms(year)
+        warnings: list[tuple[str | None, str]] = [(None, w) for w in term_warnings]
+        keys = ["crop", "operation", "operation_id"]
+        df = self.rented_acres(year).merge(
+            self.production(year)[keys + ["total_bushels", "bu_per_acre"]], on=keys, how="left")
+
+        bids = self.commodity_bids(year, how="mean")
+        def price_for(crop: str) -> float:
+            hit = bids[bids["crop"].str.contains(crop, case=False, regex=False)]
+            return float(hit["cash"].mean()) if len(hit) else np.nan
+        df["price"] = df["crop"].map({c: price_for(c) for c in df["crop"].unique()})
+
+        df = df.merge(terms, on=["operation_id", "crop"], how="inner")
+        base_total = df["base_rent"] * df["acres"]
+        df["rev_pct"] = df["percentage"] / 100
+        df["revenue"] = (df["bu_per_acre"] * df["price"]).round(2)
+        df["capped_total"] = (df["rent_max"] * df["acres"]).round(2)
+        df["capped_bonus"] = (df["capped_total"] - base_total).round(2)                 # most the bonus can be
+        df["floored_bonus"] = (df["rent_min"] * df["acres"] - base_total).round(2)      # least (negative if Min < base)
+        df["raw_bonus"] = (df["revenue"] * df["acres"] * df["rev_pct"] - base_total).round(2)
+        lower = df["floored_bonus"].fillna(-np.inf)
+        upper = df["capped_bonus"].fillna(np.inf)
+        df["bonus"] = np.minimum(np.maximum(df["raw_bonus"], lower), upper)             # NaN raw stays NaN
+        df["adj_rent"] = ((df["bonus"] + df["amt"]) / df["acres"]).round(2)
+        df["theoretical_rent"] = ((df["raw_bonus"] + df["amt"]) / df["acres"]).round(2)
+        df["price"] = df["price"].round(2)
+
+        for _, r in df[df["bonus"].isna()].iterrows():
+            why = "no bid price recorded for the year" if pd.isna(r["price"]) else "no harvest recorded yet"
+            warnings.append((r["org_name"], f"{r['operation']} ({r['crop']}): bonus not calculated, {why}."))
+        for _, r in df[df["rent_min"] > df["rent_max"]].iterrows():
+            warnings.append((r["org_name"], f"{r['operation']} ({r['crop']}): Min ({r['rent_min']:,.2f}) is above "
+                                            f"Max ({r['rent_max']:,.2f}) in the lease terms; Max wins."))
+        return df, warnings
+
+    def flexible_lease(self, year: int) -> tuple[pd.DataFrame, list[str]]:
+        """Bonus rent per field under the lease terms, plus the theoretical numbers.
+
+        Raw Bonus / Theoretical Rent ignore Min and Max entirely (can be negative or huge).
+        Bonus / Adjusted Rent are what the lease actually pays: the raw bonus held between
+        the Min and Max total rent per acre (either may be absent, meaning no limit).
+        Rows with no bid price or no harvest yet get blanks, never an estimate.
+        """
+        df, warnings = self._lease_frame(year)
+        out = df.rename(columns={
+            "operation": "Field", "org_name": "Owner", "crop": "Crop", "acres": "Acres", "base_rent": "Base Rent",
+            "total_bushels": "Total Bushels", "bu_per_acre": "Bu/Acre", "price": "Price",
+            "rent_min": "Rent Min", "rent_max": "Rent Max", "rev_pct": "Revenue %", "revenue": "Revenue",
+            "capped_total": "Capped Total", "capped_bonus": "Capped Bonus", "floored_bonus": "Floored Bonus",
+            "raw_bonus": "Raw Bonus", "bonus": "Bonus", "adj_rent": "Adjusted Rent",
+            "theoretical_rent": "Theoretical Rent",
+        })
+        cols = ["Field", "Owner", "Crop", "Acres", "Base Rent", "Total Bushels", "Bu/Acre", "Price",
+                "Rent Min", "Rent Max", "Revenue %", "Revenue", "Capped Total", "Floored Bonus", "Capped Bonus",
+                "Raw Bonus", "Bonus", "Adjusted Rent", "Theoretical Rent"]
+        return out[cols].copy(), [text for _, text in warnings]
+
+    STATEMENT_COLUMNS = ["Owner", "Field", "Crop", "Acres", "Base Rent / Acre", "Base Rent Paid", "Bu/Acre",
+                         "Avg Price", "Revenue / Acre", "Revenue Share %", "Rent Min", "Rent Max", "Bonus",
+                         "Adjusted Rent / Acre", "Total Rent"]
+
+    def lease_statements(self, year: int, owner: str | None = None) -> tuple[pd.DataFrame, list[tuple[str | None, str]]]:
+        """What a landowner is shown: terms and results per the lease, no theoretical figures.
+
+        owner=None returns every landowner (Owner column included). Warnings come back tagged with
+        the landowner they concern so a statement can carry only its own notes.
+        """
+        df, warnings = self._lease_frame(year)
+        if owner is not None:
+            df = df[df["org_name"] == owner]
+            warnings = [(o, t) for o, t in warnings if o == owner]
+        out = pd.DataFrame({
+            "Owner": df["org_name"], "Field": df["operation"], "Crop": df["crop"], "Acres": df["acres"],
+            "Base Rent / Acre": df["base_rent"], "Base Rent Paid": df["amt"], "Bu/Acre": df["bu_per_acre"],
+            "Avg Price": df["price"], "Revenue / Acre": df["revenue"], "Revenue Share %": df["percentage"],
+            "Rent Min": df["rent_min"], "Rent Max": df["rent_max"], "Bonus": df["bonus"],
+            "Adjusted Rent / Acre": df["adj_rent"], "Total Rent": df["amt"] + df["bonus"],
+        })
+        return out.sort_values(["Owner", "Field", "Crop"]).reset_index(drop=True)[self.STATEMENT_COLUMNS], warnings
+
+    def crop_values(self, year: int, crops) -> pd.DataFrame:
+        """Elevator bid prices recorded during `year` for the given crops (long form for charting).
+
+        Series names carry the year's average so a chart legend says it too.
+        """
+        bids = self.commodity_bids(year, how=None)
+        frames = []
+        for crop in dict.fromkeys(crops):
+            hit = bids[bids["crop"].str.contains(crop, case=False, regex=False)]
+            if hit.empty:
+                continue
+            average = float(np.round(hit["cash"].mean(), 2))     # same rounding as the "Avg Price" column
+            frames.append(pd.DataFrame({"date": hit["date"].dt.normalize(), "price": hit["cash"].values,
+                                        "series": f"{crop} (average {money(average)})"}))
+        if not frames:
+            return pd.DataFrame(columns=["date", "price", "series"])
+        return pd.concat(frames).sort_values(["series", "date"]).reset_index(drop=True)
+
+    # ----------------------------------------------------------- health check
+    def sanity_check(self, year: int) -> tuple[bool, pd.DataFrame]:
+        """Does cash-basis activity reconcile to the cash balances in the book?"""
+        all_tx = self.all_cash_transactions(year)
+        farm = self.farm_cash_transactions(year)
+        net_cash_flow = round(farm["amt"].sum(), 2)
+        years = all_tx["post_date"].dt.year
+        upto, prior = years <= year, years < year
+        src = all_tx["src_type"].astype("string")
+        cash_m = src.str.match("(BANK)|(CREDIT)|(CASH)", na=False)
+        ar_m, ap_m = src.str.match("RECEIVABLE", na=False), src.str.match("PAYABLE", na=False)
+
+        ending_cash = round(all_tx.loc[cash_m & upto, "amt"].sum(), 2)
+        ending_ap = round(all_tx.loc[ap_m & upto, "amt"].sum(), 2)
+        ending_ar = round(all_tx.loc[ar_m & upto, "amt"].sum(), 2)
+        prior_cash = round(all_tx.loc[cash_m & prior, "amt"].sum(), 2)
+        prior_ar_ap = round(all_tx.loc[(ar_m | ap_m) & prior, "amt"].sum(), 2)
+        net_ar_ap = round(ending_ap + ending_ar, 2)
+        expected = round(net_cash_flow + prior_ar_ap + prior_cash - net_ar_ap, 2)
+        difference = round(expected - ending_cash, 2)
+        rows = [
+            (f"{year - 1} ending cash balance", prior_cash),
+            (f"{year - 1} ending A/R + A/P balance", prior_ar_ap),
+            (f"{year} net cash inflows/outflows", net_cash_flow),
+            (f"{year} ending A/R + A/P balance", net_ar_ap),
+            (f"{year} expected ending cash", expected),
+            (f"{year} ending cash per books", ending_cash),
+            ("Difference", difference),
+        ]
+        return abs(difference) < 0.005, pd.DataFrame(rows, columns=["Check", "Amount"])

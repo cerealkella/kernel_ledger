@@ -1,0 +1,139 @@
+# Farm dashboard (GnuCash edition)
+
+A Streamlit site with a public blog and about page, plus a sign-in-only reporting dashboard that reads your GnuCash books and exports PDFs.
+
+## Run it
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python make_password_hash.py                       # prints a hash for your password
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+# edit secrets.toml: paste the hash, set books.business_path, valuation, discounts
+streamlit run app.py
+```
+
+Your GnuCash file must be in **SQLite** format (File > Save As > "sqlite3"). The dashboard opens it read-only, so it can never change your books.
+
+## Check the port on your own machine
+
+```bash
+python tests/run_tests.py /path/to/ALL_ACCOUNTS_W_PARENTS.csv   # synthetic transactions; never touches your real books
+```
+
+The tests compare the new single-query transaction fetch against your original per-account loop, and check the account-tree logic against your `ALL_ACCOUNTS_W_PARENTS.csv`.
+
+## Graphs
+
+Most reports now draw graphs on screen and in the PDF. Trend reports use line graphs (one line per category, years or months along the bottom); summaries use bar charts. To add one to your own report:
+
+```python
+from reports import ChartSpec, LineChart, ReportResult
+
+ReportResult(
+    tables={"Feed": df},
+    charts=[ChartSpec("Feed", x="Month", y=["Amount"], kind="bar", title="Feed by month",
+                      top_n=12, absolute=True)],          # 12 largest bars, as magnitudes
+    line_charts=[LineChart("Prices", long_df, x="month", y="value", series="series", x_kind="category")],
+)
+```
+
+`ChartSpec` draws from one of the report's own tables (rows labelled "Total" are skipped; `where=("Type", "EXPENSE")` filters). `LineChart` takes a long-form table with one row per point.
+
+## Cash transactions with subtotals
+
+**Cash-basis reports > Farm cash transactions with subtotals** lists the same transactions as *Farm cash transactions* (which is unchanged), grouped Category > Account, with a subtotal under every account and a total under every category: assets, liabilities, income, expenses, and non-farm expenses (plus equity or other if any appear). A short table of the category totals and a bar chart come first. Money in is positive, money out is negative.
+
+## Number formatting
+
+Dollar amounts always show two decimals with a $ sign and thousands separators, on screen, in PDFs, and (two decimals) in CSV downloads. A column counts as dollars if it is a decimal column whose name doesn't look like a quantity or percentage; a report can also list its dollar columns explicitly with `ReportResult(money_columns=(...))`. Logic lives in `core/formatting.py`.
+
+## Flexible leases
+
+Terms are read from the TOML block in each landowner's vendor notes in GnuCash:
+
+```toml
+[Vendor_Details]
+Receive_1099 = true
+Min = 150        # lowest total rent per acre (optional)
+Max = 250        # highest total rent per acre (optional)
+Corn = 33        # percent of crop revenue, one line per crop
+Soybeans = 33
+```
+
+Base rent comes from bill entries of type `Project` on the rent accounts; yields come from harvest invoices; prices are the average of that year's bids.
+
+The report shows two views side by side:
+
+- **Per the lease:** `Bonus` and `Adjusted Rent`, with the revenue-share bonus held between Min and Max. A Min below base rent allows a negative bonus.
+- **Theoretical:** `Raw Bonus` and `Theoretical Rent`, ignoring Min and Max, so you can see how negative or how high the formula would go.
+
+A missing Min or Max means no limit on that side. Rows missing a price or harvest show a blank bonus and a note, never an estimate.
+
+## Landowner statements
+
+**Land and leases > Landowner lease statement** produces the copy you send to a landowner: their fields, the lease terms, bonus and total rent, and a line graph of the elevator bid prices for their crops through the year. It never includes theoretical figures, other landowners, or internal warnings.
+
+- Pick one landowner for a single PDF, or "All landowners" to get a ZIP with one PDF per landowner (the main PDF button then holds everyone, as an internal copy).
+- A field with no harvest or no price yet shows a blank bonus and a note on that landowner's statement.
+- The wording at the top of each statement is `_statement_section()` in `reports/gnucash.py`.
+
+## Roles
+
+Users in `secrets.toml` have `role = "owner"` or anything else (treated as staff). Owner-only reports (1099, W-2, corporation value, personal books) are hidden from staff entirely.
+
+## What changed from gnucash_business_reports
+
+- `pd_db_wrangler` and SQLAlchemy are gone: `core/gnucash_db.py` uses plain `sqlite3`, read-only, with bound parameters only.
+- No files are written to disk (the old code left CSV/Excel copies of your data in the data and export folders).
+- The reporting year is an argument, not mutable state, so many browser sessions can share one `Books` object safely.
+- Account-code rules (301c, 133/134, 146/147, 9xx) live in `[farm]` settings instead of the code.
+- Deliberate fixes: 1099 and W-2 grouping no longer silently drops rows whose address line 2 or 3 is empty; grain prices use the latest bid through the end of the chosen year (identical whenever the old code found a bid that year).
+- Not ported yet: depreciation, grain invoices, Joplin note links, elevator-load import and everything that writes to the book. Writes should stay in a separate command-line tool, never in the web app.
+
+## Hosting: choosing how exposed to be
+
+1. **Your own computer only** (`streamlit run app.py`, open `localhost`). Nothing is exposed. Simplest and safest.
+2. **Your computer or a home server, reached privately.** Run it where the books already are and reach it from your phone or laptop through a private network such as Tailscale or WireGuard. The site is never on the public internet, and the login is a second layer. This is the setup I'd recommend first.
+3. **A public server with a data snapshot.** Keep the live books at home. On a schedule, copy a read-only snapshot of the business book (not the personal one) to the server. If you do this: HTTPS only (a reverse proxy such as Caddy), encrypted disk, no personal books, strongly consider leaving 1099/W-2 reports unavailable or owner-only behind two-factor sign-in (for example `st.login()` with Google or Microsoft in place of the password form), and keep the server patched.
+4. **Streamlit Community Cloud or similar shared hosting.** Not recommended for financial data. Your books would have to be uploaded to a third party.
+
+With options 3 and 4, the login in this project protects the pages, but it has no two-factor sign-in and keeps you signed in only until the tab closes. Treat it as one layer, not the only one.
+
+## Adding your own reports
+
+Every `.py` file in `reports/` is loaded automatically. Register a function and it appears in the dashboard:
+
+```python
+from reports import register, Param, ReportResult, ChartSpec
+
+@register("Feed costs", category="Expenses",
+          description="Feed spend by month.",
+          params=[Param("period", "Period", "date_range")])
+def feed_costs(period):
+    start, end = period                      # date_range arrives as (start, end)
+    df = my_feed_dataframe                   # your existing DataFrame
+    df = df[(df.date >= str(start)) & (df.date <= str(end))]
+    return df                                # that's all that's required
+```
+
+Returning a plain DataFrame (or a `{"Name": df, ...}` dict) is enough. For more, return a `ReportResult` with `metrics` (the headline numbers), a `chart` (`ChartSpec`), and `notes`. Param kinds: `date_range`, `select`, `multiselect`, `number`, `text`, `checkbox`.
+
+Tips:
+- A row whose first cell is "Total" is bolded in PDFs and left out of charts.
+- Chart x-labels sort alphabetically, so use `2026-01` rather than `Jan`.
+- Tables over 2,000 rows are cut off in the PDF (the CSV download has everything).
+- `reports/examples.py` uses made-up data; delete it once your own reports are in.
+
+## Exporting
+
+Each run gets a **Download PDF** button and a **Download CSV** per table. The **Export a report pack** tab merges every report you've run this session into one PDF with a contents page.
+
+## Security notes
+
+- Passwords are stored only as PBKDF2 hashes. Never commit `secrets.toml` (it's in `.gitignore`).
+- Failed logins are throttled per browser session. Sign-in lasts until the tab is refreshed or closed.
+- Serve the site over HTTPS (Streamlit Community Cloud and most hosts do this by default).
+- Report data is held in memory per signed-in session. If your source data is sensitive, keep it out of the public repo and load it from a private location.
+- If you later want Google/Microsoft sign-in or stay-logged-in cookies, Streamlit's built-in `st.login()` (OIDC) can replace `core/auth.py`.

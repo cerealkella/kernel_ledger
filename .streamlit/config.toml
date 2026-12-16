@@ -1,0 +1,14 @@
+[theme]
+base = "light"
+primaryColor = "#3F6B3A"
+backgroundColor = "#F6F7F2"
+secondaryBackgroundColor = "#E6ECDD"
+textColor = "#1E2A1D"
+font = "serif"
+
+[client]
+# Hides the developer menu from public visitors.
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

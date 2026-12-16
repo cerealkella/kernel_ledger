@@ -1,0 +1,63 @@
+"""Configuration for the GnuCash layer.
+
+Replaces the old appdirs/config.toml lookup. Values come from
+.streamlit/secrets.toml (see secrets.toml.example) so nothing about your
+books lives in the repository.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+_DEFAULT_RECLASS = (
+    {"prefix": "133", "name": "Corn", "income_code": "301c"},
+    {"prefix": "134", "name": "Soybeans", "income_code": "303b"},
+)
+
+
+@dataclass(frozen=True)
+class Settings:
+    business_path: Path
+    personal_path: Path | None = None
+    org_name: str = ""
+    shares: int = 0
+    discounts: Mapping[str, float] = field(default_factory=dict)
+
+    # Account-code rules that used to be hard-coded in builder.py
+    crops: tuple[str, ...] = ("Corn", "Soybeans")
+    harvest_income_codes: tuple[str, ...] = ("301c", "303b")      # not cash, dropped
+    inventory_reclass: tuple[Mapping[str, str], ...] = _DEFAULT_RECLASS
+    prepaid_prefixes: tuple[str, ...] = ("146", "147")            # treated as expense
+    nonfarm_prefix: str = "9"                                     # "NF EXPENSE"
+    grain_deduction_names: tuple[str, ...] = ("Basis", "Hedging", "Checkoff", "Marketing", "Storage")
+
+    # Flexible-lease calculator
+    lease_rent_codes: tuple[str, ...] = ("424b", "424c")      # cash-rent expense accounts
+    lease_base_action: str = "Project"                         # bill-entry type that marks BASE rent
+    lease_terms_section: str = "Vendor_Details"                # TOML table in the landowner's vendor notes
+    lease_reserved_keys: tuple[str, ...] = ("Receive_1099", "Min", "Max")   # keys that are not crop percentages
+
+    @classmethod
+    def from_mapping(cls, cfg: Mapping[str, Any]) -> "Settings":
+        books = cfg["books"]
+        farm = cfg.get("farm", {})
+        lease = cfg.get("lease", {})
+        defaults = cls.__dataclass_fields__
+        return cls(
+            business_path=Path(books["business_path"]).expanduser(),
+            personal_path=Path(books["personal_path"]).expanduser() if books.get("personal_path") else None,
+            org_name=cfg.get("site", {}).get("name", ""),
+            shares=int(cfg.get("valuation", {}).get("shares", 0)),
+            discounts=dict(cfg.get("discounts", {})),
+            crops=tuple(farm.get("crops", defaults["crops"].default)),
+            harvest_income_codes=tuple(farm.get("harvest_income_codes", defaults["harvest_income_codes"].default)),
+            inventory_reclass=tuple(dict(r) for r in farm.get("inventory_reclass", _DEFAULT_RECLASS)),
+            prepaid_prefixes=tuple(farm.get("prepaid_prefixes", defaults["prepaid_prefixes"].default)),
+            nonfarm_prefix=str(farm.get("nonfarm_prefix", "9")),
+            grain_deduction_names=tuple(farm.get("grain_deduction_names", defaults["grain_deduction_names"].default)),
+            lease_rent_codes=tuple(lease.get("rent_codes", defaults["lease_rent_codes"].default)),
+            lease_base_action=str(lease.get("base_rent_entry_type", "Project")),
+            lease_terms_section=str(lease.get("terms_section", "Vendor_Details")),
+            lease_reserved_keys=tuple(lease.get("reserved_keys", defaults["lease_reserved_keys"].default)),
+        )
