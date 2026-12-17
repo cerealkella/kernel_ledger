@@ -198,7 +198,8 @@ def _line_chart_drawing(chart, width: float) -> Drawing | None:
     ay = plot.yValueAxis
     ay.valueMin, ay.valueMax = ticks[0], ticks[-1]
     ay.valueSteps = ticks
-    ay.labelTextFormat = (lambda v: money(v)) if chart.y_is_money else (lambda v: f"{v:,.2f}")
+    whole = all(abs(t - round(t)) < 1e-9 for t in ticks)
+    ay.labelTextFormat = (lambda v: money(v)) if chart.y_is_money else (lambda v: f"{v:,.0f}" if whole else f"{v:,.2f}")
     ay.labels.fontName, ay.labels.fontSize = "Helvetica", 7.5
     ay.visibleGrid, ay.gridStrokeColor, ay.gridStrokeWidth = True, RULE, 0.4
     ay.strokeColor = RULE
@@ -238,7 +239,8 @@ def _bar_chart_drawing(spec, frame: pd.DataFrame, width: float, dollars: bool = 
     ticks = _nice_ticks(min(0.0, min(flat)), max(0.0, max(flat)))
     chart.valueAxis.valueMin, chart.valueAxis.valueMax = ticks[0], ticks[-1]
     chart.valueAxis.valueSteps = ticks
-    chart.valueAxis.labelTextFormat = (lambda v: money(v)) if dollars else (lambda v: f"{v:,.0f}" if abs(v) >= 100 else f"{v:,.2f}")
+    whole = all(abs(t - round(t)) < 1e-9 for t in ticks)           # no decimals on the axis if every tick is a whole number
+    chart.valueAxis.labelTextFormat = (lambda v: money(v)) if dollars else (lambda v: f"{v:,.0f}" if whole else f"{v:,.2f}")
     chart.valueAxis.labels.fontName, chart.valueAxis.labels.fontSize = "Helvetica", 7.5
     chart.valueAxis.visibleGrid, chart.valueAxis.gridStrokeColor, chart.valueAxis.gridStrokeWidth = True, RULE, 0.4
     chart.valueAxis.strokeColor = RULE

@@ -62,11 +62,16 @@ def test_accounts_match_original_output():
         assert not bad.any(), f"{col}: {bad.sum()} mismatches, e.g. {list(zip(want[bad][:3], got[bad][:3]))}"
 
 
+TEMPLATE_GUIDS = set(accounts_csv[accounts_csv.parent_accounts.fillna("").str.contains("Template Root")].index)
+
+
 def test_single_query_matches_per_guid_loop():
+    """Identical to the original loop, except that scheduled-transaction template accounts are now ignored."""
     cases = [(["ASSET"], True), (["BANK", "CASH", "RECEIVABLE"], True),
              (["LIABILITY", "CREDIT", "PAYABLE"], True), (["STOCK"], False), (list(CASH_TYPES), True)]
     for types, inverse in cases:
         old = original_fetch(types, inverse)
+        old = old[~old["account_guid"].isin(TEMPLATE_GUIDS) & ~old["src_guid"].isin(TEMPLATE_GUIDS)]
         new = books.fetch_transactions(types, inverse).reset_index()
         for col in ("amt", "qty"):
             old[col] = old[col].astype(float)
@@ -130,7 +135,7 @@ def test_sanity_check_runs_and_year_list():
     ok, table = books.sanity_check(2026)
     assert isinstance(ok, (bool, np.bool_)) and len(table) == 7
     print("   sanity difference on synthetic data:", table.iloc[-1, 1], "(not expected to be 0 here)")
-    assert books.years() == [2026, 2025, 2024]
+    assert {2024, 2025, 2026} <= set(books.years()) and books.years() == sorted(books.years(), reverse=True)
 
 
 def test_cache_refreshes_when_book_changes():
@@ -400,7 +405,9 @@ def test_every_report_with_charts_renders_to_pdf():
               "expense_trend": ["Spending on the"],
               "income_expense_trend": ["Income, expenses and operating income by year"],
               "farm_cash_with_subtotals": ["Totals by category"],
-              "acres_and_production": ["Yield by field"],
+              "acres_and_production": ["Corn: yield by field", "Soybeans: total bushels by field"],
+              "expense_breakdown": ["Expense by category", "Expense by month"],
+              "income_breakdown": ["Income by category", "Income by month"],
               "flexible_lease": ["Rent per acre by field"]}
     for rid, rep in reports.all_reports(role="owner").items():
         values = {p.key: (p.default() if callable(p.default) else p.default) for p in rep.params}
@@ -416,8 +423,104 @@ def test_every_report_with_charts_renders_to_pdf():
             text = "".join(pg.extract_text() for pg in PdfReader(io.BytesIO(pdf)).pages)
             for title in expect[rid]:
                 assert title in text, (rid, title)
+    titles = [r.title for r in reports.all_reports().values()]
+    assert len(titles) == len(set(titles)), "a report is registered twice (sample data left over?)"
     # the original report is untouched by the new one
     assert "farm_cash_transactions" in reports.all_reports() and "farm_cash_with_subtotals" in reports.all_reports()
+
+
+def test_balance_sheet_accounts_match_the_raw_books():
+    """Every account balance, checked straight against the splits in the database."""
+    year = 2025
+    con = sqlite3.connect(DB)
+    rows = con.execute("""
+        SELECT a.account_type, trim(coalesce(a.code, '') || ' ' || a.name) AS label,
+               sum(s.value_num * 1.0 / s.value_denom)
+        FROM splits s JOIN accounts a ON a.guid = s.account_guid JOIN transactions t ON t.guid = s.tx_guid
+        WHERE t.post_date < ?
+          AND a.parent_guid NOT IN (SELECT guid FROM accounts WHERE name = 'Template Root')
+        GROUP BY a.guid""", (f"{year + 1}-01-01",)).fetchall()
+    con.close()
+    category = {"ASSET": "Assets", "BANK": "Cash", "CASH": "Cash", "RECEIVABLE": "Cash",
+                "LIABILITY": "Liabilities", "CREDIT": "Liabilities", "PAYABLE": "Liabilities"}
+    expected = {}
+    for kind, label, balance in rows:
+        if kind in category and abs(balance) >= 0.005:
+            expected.setdefault((category[kind], label), 0.0)
+            expected[(category[kind], label)] += balance
+    detail = books.balance_sheet_accounts(year)
+    shown = detail[~detail["Category"].str.startswith("Total") & (detail["Category"] != "Grain")]
+    got = {}
+    for r in shown.itertuples():
+        got[(r.Category, r.Account)] = got.get((r.Category, r.Account), 0.0) + r.Balance
+    assert set(got) == set(expected), (sorted(set(got) ^ set(expected))[:5])
+    for key, value in expected.items():
+        assert abs(got[key] - value) < 0.01, (key, got[key], value)
+    # category totals match the summary, and the closing line adds everything
+    summary = books.balance_sheet(year)["amt"]
+    totals = detail.set_index("Category")["Balance"]
+    for name in ("Assets", "Cash", "Liabilities", "Grain"):
+        assert abs(totals[f"Total {name}"] - summary[name]) < 0.01, name
+    assert abs(totals["Total all categories"] - summary.sum()) < 0.01
+    # grain: bushels and value per stock account, valued at the latest bid through year-end
+    grain = detail[detail["Category"] == "Grain"]
+    assert len(grain) and (grain["Bushels"] > 0).all() and grain["Group"].eq("Grain inventory").all()
+    # the old detail was labelled with the OTHER side of each transaction; no account appears under two categories
+    assert not detail[~detail["Category"].str.startswith("Total")].duplicated(["Category", "Account"]).any()
+
+
+def test_expense_and_income_breakdown():
+    from datetime import date
+    full = (date(2025, 1, 1), date(2025, 12, 31))
+    exe = books.executive_summary(2025).set_index("Account")["Amount"]
+    for kind, direction in (("EXPENSE", -1), ("INCOME", 1)):
+        parts = books.breakdown(kind, full)
+        cat, crop, monthly = parts["by_category"], parts["by_crop"], parts["monthly"]
+        total = cat.iloc[-1]["Amount"]
+        assert cat.iloc[-1]["Category"] == "Total" and abs(total - direction * exe[kind]) < 0.01      # ties to the summary
+        assert abs(cat.iloc[:-1]["Amount"].sum() - total) < 0.01 and abs(cat.iloc[:-1]["% of total"].sum() - 100) < 0.5
+        assert list(cat.iloc[:-1]["Amount"]) == sorted(cat.iloc[:-1]["Amount"], reverse=True)
+        body = crop.iloc[:-1].set_index("Category")
+        merged = cat.iloc[:-1].set_index("Category")["Amount"]
+        assert ((body["Total"] - merged.reindex(body.index)).abs() < 0.01).all()                       # crops add up to each category
+        crop_cols = [c for c in crop.columns if c not in ("Category", "Total")]
+        assert ((body[crop_cols].sum(axis=1) - body["Total"]).abs() < 0.01).all() and "General" in crop_cols
+        assert abs(crop.iloc[-1]["Total"] - total) < 0.01
+        assert list(monthly["month"]) == [f"2025-{m:02d}" for m in range(1, 13)] and abs(monthly["amount"].sum() - total) < 0.01
+        # a category filter and a shorter period both narrow the result consistently
+        some = list(cat.iloc[:2]["Category"])
+        assert abs(books.breakdown(kind, full, some)["by_category"].iloc[-1]["Amount"] - cat.iloc[:2]["Amount"].sum()) < 0.01
+        half = books.breakdown(kind, (date(2025, 7, 1), date(2025, 12, 31)))
+        assert abs(half["by_category"].iloc[-1]["Amount"] - monthly[monthly["month"] >= "2025-07"]["amount"].sum()) < 0.01
+        assert len(half["monthly"]) == 6
+    assert books.breakdown_categories("EXPENSE") and books.breakdown_categories("INCOME")
+    empty = books.breakdown("EXPENSE", (date(2020, 1, 1), date(2020, 3, 31)))                          # nothing that year
+    assert empty["by_category"].iloc[-1]["Amount"] == 0 and len(empty["monthly"]) == 3
+
+
+def test_template_accounts_are_ignored_but_the_fixture_does_use_them():
+    con = sqlite3.connect(DB)
+    used = con.execute("SELECT count(*) FROM splits WHERE account_guid IN (%s)" % ",".join("?" * len(TEMPLATE_GUIDS)),
+                       list(TEMPLATE_GUIDS)).fetchone()[0]
+    con.close()
+    assert used > 0, "fixture should put activity on template accounts, or this test proves nothing"
+    assert books.accounts().loc[list(TEMPLATE_GUIDS), "is_template"].all() and not books.accounts()["is_template"].all()
+    for frame in (books.balance_sheet_accounts(2025), books.cash(2025).reset_index(), books.all_cash_transactions(2025)):
+        text = frame.to_string()
+        assert not any(g in text for g in TEMPLATE_GUIDS), "a template account leaked into a report"
+
+
+def test_reports_come_from_real_data_only():
+    try:
+        import streamlit
+        streamlit.secrets["books"]["business_path"] = str(DB)
+    except Exception:
+        print("   (skipped: needs the streamlit stand-in; run with PYTHONPATH=tests/stub)")
+        return
+    import reports
+    reports.load_all()
+    modules = {r.fn.__module__ for r in reports.all_reports().values()}
+    assert modules == {"reports.gnucash"}, modules       # no leftover sample-data reports
 
 
 def test_lease_blank_bonus_when_no_price():

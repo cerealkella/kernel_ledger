@@ -24,6 +24,18 @@ python tests/run_tests.py /path/to/ALL_ACCOUNTS_W_PARENTS.csv   # synthetic tran
 
 The tests compare the new single-query transaction fetch against your original per-account loop, and check the account-tree logic against your `ALL_ACCOUNTS_W_PARENTS.csv`.
 
+## If a sample-data report still shows up
+
+Early versions shipped `reports/examples.py` with made-up data (including an "Expense breakdown" on sample figures). It is no longer part of the project, but extracting a new zip over an old folder does not delete old files. If you still see sample reports, delete `reports/examples.py` (and its `__pycache__` entry). The real **Expense breakdown** and **Income breakdown** live in `reports/gnucash.py`, and a test fails if any report comes from anywhere else.
+
+## Expense and income breakdown
+
+Pick a date range and (optionally) which categories to include. You get totals by category with each one's share, the same categories split by crop (General means not tied to Corn or Soybeans, taken from where the account sits in your chart of accounts), a bar chart of the largest categories, and a month-by-month line graph. Expenses are shown as amounts spent (positive). Both reports use the same code, so they always mirror each other.
+
+## Balance sheet details
+
+*Account balances* lists the accounts you hold (equipment, bank accounts, loans, grain bins) with their year-end balance, grouped like the summary, with a total for each category that matches the summary. Liabilities are negative. Zero-balance accounts are left out. Scheduled-transaction templates (GnuCash keeps them under a hidden "Template Root") are ignored everywhere because they are not real money.
+
 ## Graphs
 
 Most reports now draw graphs on screen and in the PDF. Trend reports use line graphs (one line per category, years or months along the bottom); summaries use bar charts. To add one to your own report:
@@ -124,7 +136,6 @@ Tips:
 - A row whose first cell is "Total" is bolded in PDFs and left out of charts.
 - Chart x-labels sort alphabetically, so use `2026-01` rather than `Jan`.
 - Tables over 2,000 rows are cut off in the PDF (the CSV download has everything).
-- `reports/examples.py` uses made-up data; delete it once your own reports are in.
 
 ## Exporting
 

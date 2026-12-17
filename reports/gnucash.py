@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 
@@ -59,13 +59,12 @@ if runtime.configured():          # otherwise this module registers nothing
     def balance_sheet(year):
         books = runtime.business()
         summary = books.balance_sheet(year).reset_index().rename(columns={"balance_sheet_category": "Category", "amt": "Amount", "qty": "Quantity"})
-        detail = books.balance_sheet_details(year).reset_index()
-        detail = detail[["balance_sheet_category", "finpack_account", "account_name", "amt"]].groupby(
-            ["balance_sheet_category", "finpack_account", "account_name"], as_index=False)["amt"].sum()
-        detail.columns = ["Category", "Group", "Account", "Amount"]
-        return ReportResult(tables={"Balance sheet": summary, "Account detail": detail},
+        detail = books.balance_sheet_accounts(year)
+        return ReportResult(tables={"Balance sheet": summary, "Account balances": detail},
                             chart=ChartSpec("Balance sheet", x="Category", y=["Amount"],
-                                            title="Assets, cash, liabilities and grain"))
+                                            title="Assets, cash, liabilities and grain"),
+                            notes="Account balances are year-end balances of the accounts you hold, grouped like the "
+                                  "summary, and each category total matches the summary above. Liabilities are negative.")
 
     @register("Corporation value", category="Financial statements",
               description="Discounted balance sheet and per-share value, using the discounts in your settings.",
@@ -164,6 +163,40 @@ if runtime.configured():          # otherwise this module registers nothing
             chart=ChartSpec("Category totals", x="Category", y=["Amount"], title="Totals by category"),
             notes="Money in is positive and money out is negative, as in the other cash-basis reports.")
 
+
+    def _year_to_date():
+        today = date.today()
+        return date(today.year, 1, 1), today
+
+    def _register_breakdown(account_type: str, report_id: str, title: str, verb: str, description: str):
+        """One report body for both directions, so Expense and Income breakdowns always match."""
+        @register(title, category="Cash-basis reports", id=report_id, description=description,
+                  params=[Param("period", "Period", "date_range", default=_year_to_date),
+                          Param("categories", "Categories", "multiselect",
+                                options=lambda: tuple(runtime.business().breakdown_categories(account_type)))])
+        def report(period, categories):
+            parts = runtime.business().breakdown(account_type, period, categories)
+            by_cat, by_crop, monthly = parts["by_category"], parts["by_crop"], parts["monthly"]
+            total = by_cat.iloc[-1]["Amount"]
+            ranked = by_cat.iloc[:-1]
+            metrics = {f"Total {verb.lower()}": money(total), "Categories": f"{len(ranked)}"}
+            if len(ranked):
+                metrics["Largest category"] = f"{ranked.iloc[0]['Category']} ({money(ranked.iloc[0]['Amount'])})"
+            line = monthly.assign(series=verb)
+            return ReportResult(
+                tables={"By category": by_cat, "By crop": by_crop}, metrics=metrics,
+                chart=ChartSpec("By category", x="Category", y=["Amount"], title=f"{title.split()[0]} by category (largest 12)"),
+                line_charts=[LineChart(f"{title.split()[0]} by month", line, x="month", y="amount",
+                                       series="series", x_kind="category")],
+                notes="Cash-basis, from the same transactions as the other cash-basis reports. Crop comes from where "
+                      "each account sits in your chart of accounts; General is anything not tied to a single crop.")
+        return report
+
+    _register_breakdown("EXPENSE", "expense_breakdown", "Expense breakdown", "Spent",
+                        "Spending by category between two dates, split by crop, with a month-by-month graph.")
+    _register_breakdown("INCOME", "income_breakdown", "Income breakdown", "Received",
+                        "Money received by category between two dates, split by crop, with a month-by-month graph.")
+
     # ----------------------------------------------------- land, yields, leases
     @register("Acres and production", category="Land and leases", params=[YEAR],
               description="Rented acres per field, bushels harvested and yield per acre.")
@@ -178,8 +211,11 @@ if runtime.configured():          # otherwise this module registers nothing
         return ReportResult(tables={"Production by field": production, "Rented acres": rented},
                             metrics={"Acres": f"{rented['Acres'].sum():,.2f}",
                                      "Bushels": f"{production['Total bushels'].sum():,.2f}"},
-                            chart=ChartSpec("Production by field", x="Field", y=["Bu/acre"],
-                                            title="Yield by field (bushels per acre)"))
+                            charts=[spec for crop in sorted(production["Crop"].unique()) for spec in (
+                                ChartSpec("Production by field", x="Field", y=["Bu/acre"], where=("Crop", crop),
+                                          title=f"{crop}: yield by field (bushels per acre)"),
+                                ChartSpec("Production by field", x="Field", y=["Total bushels"], where=("Crop", crop),
+                                          title=f"{crop}: total bushels by field"))])
 
     @register("Flexible lease calculator", category="Land and leases", roles=OWNER, params=[YEAR],
               description="Bonus rent owed to each landowner: a share of crop revenue above base rent, held "

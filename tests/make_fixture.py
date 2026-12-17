@@ -61,6 +61,12 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
         con.execute("INSERT INTO slots(obj_guid,name,slot_type,string_val) VALUES (?,?,?,?)",
                     (r.guid, "notes", 4, r.account_notes))
 
+    # Scheduled-transaction templates live under a hidden "Template Root". Real transactions never touch them;
+    # only template transactions do (both legs in template accounts). Keep those two worlds separate.
+    is_template = acc.parent_accounts.fillna("").str.contains("Template Root")
+    templates = acc[is_template].guid.tolist()
+    acc = acc[~is_template]
+
     usd = acc[acc.account_type == "BANK"].commodity_guid.iloc[0]
     stock = acc[acc.account_type == "STOCK"]
     names = {}
@@ -129,6 +135,11 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
         else:                # grain into inventory (stock account) from harvest income, with quantity
             bu = rnd.randint(500, 9000)
             tx(d, "Harvest", [(rnd.choice(stock_acc), amt, bu * 100), (rnd.choice(income), -amt, -amt)])
+
+    # template transactions: must be ignored by every report
+    if len(templates) >= 2:
+        for month in range(2, 8):
+            tx(date(2025, month, 10), "Scheduled template", [(templates[0], 12345), (templates[1], -12345)])
 
     # vendors / invoices / employees so those queries have something to read
     vend, cust, job_v, job_c = g(), g(), g(), g()

@@ -98,6 +98,8 @@ class Books:
                 return parts[len(parts) - n] if len(parts) > n - 1 else ""
 
             df["parent_accounts"] = df["guid"].map(chain)
+            # GnuCash keeps scheduled-transaction templates under a hidden "Template Root"; they are not real money
+            df["is_template"] = df["parent_accounts"].str.contains("Template Root", regex=False)
             df["finpack_account"] = df["parent_accounts"].map(lambda p: level(p, 4))
             blank = df["finpack_account"] == ""
             df.loc[blank, "finpack_account"] = df.loc[blank, "name"]
@@ -161,7 +163,9 @@ class Books:
             return tx
 
         tx = self._memo(("tx", types, inverse), build)
-        tx = tx.join(self.accounts()[["finpack_account", "parent_accounts"]], on="account_guid")
+        templates = self.accounts().index[self.accounts()["is_template"]]
+        tx = tx[~tx["account_guid"].isin(templates) & ~tx["src_guid"].isin(templates)]
+        tx = tx.join(self.accounts()[["finpack_account", "parent_accounts", "crop"]], on="account_guid")
 
         inv = (self.invoices(year).groupby(["tx_guid", "account_guid"]).sum(numeric_only=True))
         tx = tx.set_index(["tx_guid", "account_guid"]).join(inv[["quantity"]])
@@ -173,7 +177,7 @@ class Books:
 
     def guids_of_types(self, types) -> list[str]:
         acc = self.accounts()
-        return acc[acc["account_type"].isin(types)].index.tolist()
+        return acc[acc["account_type"].isin(types) & ~acc["is_template"]].index.tolist()
 
     # ---------------------------------------------------------- balance sheet
     def assets(self, year=0):
@@ -206,6 +210,56 @@ class Books:
             frame["balance_sheet_category"] = label
             parts.append(frame)
         return pd.concat(parts)
+
+    def grain_account_values(self, year=0) -> pd.DataFrame:
+        """Grain on hand per stock account: bushels and value at the latest bid through year-end."""
+        stock = self.stock(year)
+        stock = stock[~stock["src_name"].isin(self.s.grain_deduction_names)]
+        held = stock.groupby(["account_guid", "commodity_guid"], as_index=False)["qty"].sum()
+        bids = self.commodity_bids(year, how="last").set_index("commodity_guid")["cash"]
+        held["amt"] = held["qty"] * held["commodity_guid"].map(bids)
+        return held
+
+    BALANCE_ORDER = ("Assets", "Cash", "Liabilities", "Grain")
+
+    def balance_sheet_accounts(self, year=0) -> pd.DataFrame:
+        """Year-end balance of each balance-sheet account, grouped Category > Group, with a total per category.
+
+        Each row is an account you hold (equipment, a bank account, a loan, a grain bin), not the other side
+        of its transactions. The rows add up to the category totals in balance_sheet(). Liabilities are
+        negative, as in the balance sheet. Accounts with a zero balance are left out.
+        """
+        accounts = self.accounts()
+        parts = []
+        for label, frame in (("Assets", self.assets(year)), ("Cash", self.cash(year)),
+                             ("Liabilities", self.liabilities(year))):
+            balances = frame.groupby("src_guid")["amt"].sum().rename("balance").reset_index().rename(columns={"src_guid": "guid"})
+            balances["Category"], balances["bushels"] = label, np.nan
+            parts.append(balances)
+        grain = self.grain_account_values(year).rename(columns={"account_guid": "guid", "amt": "balance", "qty": "bushels"})
+        grain["Category"] = "Grain"
+        parts.append(grain[["guid", "balance", "Category", "bushels"]])
+
+        df = pd.concat(parts, ignore_index=True)
+        df = df[df["balance"].abs() >= 0.005]
+        info = accounts.loc[df["guid"], ["name", "code", "finpack_account"]].reset_index(drop=True)
+        info["code"] = info["code"].fillna("")
+        df = pd.concat([df.reset_index(drop=True), info], axis=1)
+        df["Group"] = np.where(df["Category"] == "Grain", "Grain inventory", df["finpack_account"])
+        df = df.rename(columns={"name": "Account", "code": "Code", "balance": "Balance", "bushels": "Bushels"})
+
+        rows = []
+        for category in self.BALANCE_ORDER:
+            part = df[df["Category"] == category].sort_values(["Group", "Code", "Account"])
+            for r in part.itertuples():
+                rows.append({"Category": category, "Group": r.Group, "Account": f"{r.Code} {r.Account}".strip(),
+                             "Balance": r.Balance, "Bushels": r.Bushels})
+            if len(part):
+                rows.append({"Category": f"Total {category}", "Group": "", "Account": "", "Balance": part["Balance"].sum(),
+                             "Bushels": part["Bushels"].sum() if category == "Grain" else np.nan})
+        out = pd.DataFrame(rows, columns=["Category", "Group", "Account", "Balance", "Bushels"])
+        out.loc[len(out)] = ["Total all categories", "", "", df["Balance"].sum(), np.nan]
+        return out
 
     def balance_sheet(self, year=0) -> pd.DataFrame:
         main = (self.balance_sheet_details(year).groupby("balance_sheet_category")[["amt", "qty"]].sum())
@@ -298,6 +352,52 @@ class Books:
         return pd.DataFrame({"month": months, "Income": by_month["INCOME"].values,
                              "Expenses": by_month["EXPENSE"].abs().values,
                              "Net operating income": (by_month["INCOME"] + by_month["EXPENSE"]).values})
+
+    def breakdown_categories(self, account_type: str) -> list[str]:
+        """Finpack categories that have cash-basis activity of this type ("EXPENSE" or "INCOME") in any year."""
+        tx = self.farm_cash_transactions(0)
+        return sorted(tx.loc[tx["account_type"] == account_type, "finpack_account"].dropna().unique())
+
+    def breakdown(self, account_type: str, period, categories=None) -> dict[str, pd.DataFrame]:
+        """Cash-basis spending (EXPENSE) or receipts (INCOME) between two dates.
+
+        Returns "by_category" (amount and share), "by_crop" (category x crop, with totals) and "monthly".
+        Expenses come back as positive amounts: this is what was spent.
+        """
+        start, end = period
+        tx = self.farm_cash_transactions(0)
+        day = tx["post_date"].dt.date
+        tx = tx[(tx["account_type"] == account_type) & (day >= start) & (day <= end)]
+        if categories:
+            tx = tx[tx["finpack_account"].isin(list(categories))]
+        tx = tx.assign(amount=tx["amt"] * (-1 if account_type == "EXPENSE" else 1))
+        if tx.empty:
+            months = [str(m) for m in pd.period_range(start, end, freq="M")]
+            return {"by_category": pd.DataFrame([["Total", 0.0, 0.0]], columns=["Category", "Amount", "% of total"]),
+                    "by_crop": pd.DataFrame([["Total", 0.0]], columns=["Category", "Total"]),
+                    "monthly": pd.DataFrame({"month": months, "amount": 0.0})}
+
+        by_cat = (tx.groupby("finpack_account", as_index=False)["amount"].sum()
+                  .rename(columns={"finpack_account": "Category", "amount": "Amount"})
+                  .sort_values("Amount", ascending=False, ignore_index=True))
+        total = by_cat["Amount"].sum()
+        by_cat["% of total"] = (by_cat["Amount"] / total * 100).round(1) if total else 0.0
+        by_cat.loc[len(by_cat)] = ["Total", total, 100.0 if total else 0.0]
+
+        crops = tx.pivot_table(index="finpack_account", columns="crop", values="amount", aggfunc="sum", fill_value=0.0)
+        crops = crops[[c for c in ["General", *self.s.crops] if c in crops.columns] +
+                      [c for c in crops.columns if c not in ["General", *self.s.crops]]]
+        crops["Total"] = crops.sum(axis=1)
+        crops = crops.sort_values("Total", ascending=False)
+        crops.loc["Total"] = crops.sum()
+        crops = crops.rename_axis("Category").reset_index()
+        crops.columns = [str(c) for c in crops.columns]
+
+        months = pd.period_range(start, end, freq="M")
+        monthly = (tx.assign(month=tx["post_date"].dt.strftime("%Y-%m")).groupby("month")["amount"].sum()
+                   .reindex([str(m) for m in months], fill_value=0.0).rename_axis("month").reset_index())
+        monthly.columns = ["month", "amount"]
+        return {"by_category": by_cat, "by_crop": crops, "monthly": monthly}
 
     def summary(self, groupby: list[str], year=0) -> pd.DataFrame:
         return (self.farm_cash_transactions(year).sort_values("account_code")
