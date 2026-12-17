@@ -12,6 +12,8 @@ from core import pdf_export
 from core.formatting import money
 from core.site import site
 from ledger import runtime
+from ledger.books import Books
+from ledger.checks import run_checks
 from reports import Attachment, ChartSpec, LineChart, Param, ReportResult, register
 
 if runtime.configured():          # otherwise this module registers nothing
@@ -198,8 +200,16 @@ if runtime.configured():          # otherwise this module registers nothing
                         "Money received by category between two dates, split by crop, with a month-by-month graph.")
 
     # ----------------------------------------------------- land, yields, leases
+    def _crop_totals(acres: pd.Series, bushels: pd.Series, crops) -> dict[str, str]:
+        """Acres and bushels for each crop, never added together across crops."""
+        out = {}
+        for crop in crops:
+            out[f"{crop} acres"] = f"{acres.get(crop, 0):,.2f}"
+            out[f"{crop} bushels"] = f"{bushels.get(crop, 0):,.2f}"
+        return out
+
     @register("Acres and production", category="Land and leases", params=[YEAR],
-              description="Rented acres per field, bushels harvested and yield per acre.")
+              description="Total acres and bushels for each crop, then rented acres, bushels harvested and yield per field.")
     def acres_and_production(year):
         books = runtime.business()
         rented = books.rented_acres(year).rename(columns={
@@ -208,14 +218,42 @@ if runtime.configured():          # otherwise this module registers nothing
         production = books.production(year).rename(columns={
             "crop": "Crop", "operation": "Field", "total_bushels": "Total bushels",
             "acres": "Acres", "bu_per_acre": "Bu/acre"}).drop(columns="operation_id")
-        return ReportResult(tables={"Production by field": production, "Rented acres": rented},
-                            metrics={"Acres": f"{rented['Acres'].sum():,.2f}",
-                                     "Bushels": f"{production['Total bushels'].sum():,.2f}"},
-                            charts=[spec for crop in sorted(production["Crop"].unique()) for spec in (
-                                ChartSpec("Production by field", x="Field", y=["Bu/acre"], where=("Crop", crop),
-                                          title=f"{crop}: yield by field (bushels per acre)"),
-                                ChartSpec("Production by field", x="Field", y=["Total bushels"], where=("Crop", crop),
-                                          title=f"{crop}: total bushels by field"))])
+        crops = sorted(set(rented["Crop"]) | set(production["Crop"]))
+        return ReportResult(
+            tables={"Production by field": production, "Rented acres": rented},
+            metrics=_crop_totals(rented.groupby("Crop")["Acres"].sum(), production.groupby("Crop")["Total bushels"].sum(), crops),
+            charts=[ChartSpec("Production by field", x="Field", y=["Bu/acre"], where=("Crop", crop),
+                              title=f"{crop}: yield by field (bushels per acre)")
+                    for crop in sorted(production["Crop"].unique())])
+
+    @register("Acres and production trend", category="Land and leases",
+              description="Acres, bushels and yield for each field and crop across several years, with a yield graph per crop.",
+              params=[YEAR, Param("years_back", "Years to show", "number", default=5)])
+    def acres_and_production_trend(year, years_back):
+        trend = runtime.business().production_trend(year, int(years_back))
+        if trend.empty:
+            return ReportResult(tables={"Yield (bu/acre)": pd.DataFrame(columns=["Crop", "Field"])},
+                                money_columns=(), notes="No rented acres or harvest recorded in these years.")
+
+        def wide(column: str) -> pd.DataFrame:
+            table = trend.pivot(index=["crop", "operation"], columns="year", values=column)
+            table.columns = [str(c) for c in table.columns]
+            return table.reset_index().rename(columns={"crop": "Crop", "operation": "Field"})
+
+        latest = trend[trend["year"] == year]
+        crops = sorted(trend["crop"].unique())
+        charts = []
+        for crop in crops:
+            part = trend[(trend["crop"] == crop)].dropna(subset=["bu_per_acre"])
+            if len(part):
+                long = pd.DataFrame({"year": part["year"].astype(str), "value": part["bu_per_acre"], "series": part["operation"]})
+                charts.append(LineChart(f"{crop}: yield by field (bushels per acre)", long, x="year", y="value",
+                                        series="series", x_kind="category", y_is_money=False))
+        return ReportResult(
+            tables={"Yield (bu/acre)": wide("bu_per_acre"), "Total bushels": wide("total_bushels"), "Acres": wide("acres")},
+            metrics=_crop_totals(latest.groupby("crop")["acres"].sum(), latest.groupby("crop")["total_bushels"].sum(), crops),
+            line_charts=charts, money_columns=(),
+            notes=f"The totals at the top are for {year}. Years with no rent or harvest for a field are blank.")
 
     @register("Flexible lease calculator", category="Land and leases", roles=OWNER, params=[YEAR],
               description="Bonus rent owed to each landowner: a share of crop revenue above base rent, held "
@@ -347,3 +385,34 @@ if runtime.configured():          # otherwise this module registers nothing
         return ReportResult(tables={"Reconciliation": table},
                             metrics={"Result": "Balanced" if ok else "Out of balance",
                                      "Difference": f"${table.iloc[-1, 1]:,.2f}"})
+
+    @register("Excluded transactions", category="Data checks", params=[YEAR],
+              description="Everything the cash-basis reports leave out, grouped by the reason, so you can spot "
+                          "anything that was excluded by mistake.")
+    def excluded_transactions(year):
+        books = runtime.business()
+        parts = books.excluded_transactions(year)
+        summary = pd.DataFrame([{"Reason": reason, "Rows": len(df), "Net amount": df["Amount"].sum(),
+                                 "Why it is excluded": Books.EXCLUSION_REASONS[reason]} for reason, df in parts.items()])
+        total, kept = books.cash_basis_rows(year)
+        removed = sum(len(parts[r]) for r in Books.CASH_BASIS_REASONS)
+        return ReportResult(
+            tables={"Summary": summary, **{reason: df for reason, df in parts.items() if len(df)}},
+            metrics={"Cash-basis rows": f"{total:,}", "Kept in the reports": f"{kept:,}", "Left out (first four reasons)": f"{removed:,}"},
+            notes="Cash-basis rows are one side of a transaction, so a transfer appears once for each side. Kept plus the first "
+                  "four reasons equals every cash-basis row in the year. The other reasons never reach the cash-basis data.")
+
+    @register("Data validation", category="Data checks", roles=OWNER, params=[YEAR],
+              description="Checks for problems that quietly make a report wrong: unbalanced entries, bad dates, unposted "
+                          "invoices, missing codes, duplicates, odd balances, reports that disagree, and gaps in lease setup.")
+    def data_validation(year):
+        checks = run_checks(runtime.business(), year)
+        summary = pd.DataFrame([{"Check": c.name, "Status": c.status, "Items": c.items, "What it means": c.meaning} for c in checks])
+        counts = summary["Status"].value_counts()
+        return ReportResult(
+            tables={"Checks": summary, **{c.name: c.detail for c in checks if c.detail is not None and len(c.detail)}},
+            metrics={"Fail": f"{counts.get('Fail', 0)}", "Review": f"{counts.get('Review', 0)}",
+                     "Info": f"{counts.get('Info', 0)}", "Passed": f"{counts.get('Pass', 0)}"},
+            money_columns=("Amount", "Balance", "Out of balance by", "Extra counted", "Amount (net)", "Total"),
+            notes="Fail means a report is almost certainly wrong. Review means something looks off. Info is worth knowing and "
+                  "often normal. Details for anything that did not pass follow the table.")

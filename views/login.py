@@ -1,9 +1,10 @@
 import streamlit as st
 
 from core import auth
+from core.site import APP_NAME, APP_TAGLINE
 
-st.title("Farm office sign in")
-st.caption("For owners and staff. Public visitors can read the blog without signing in.")
+st.title(f"{APP_NAME} sign in")
+st.caption(f"{APP_TAGLINE}. For owners and staff; public visitors can read the blog without signing in.")
 
 if not auth.users_configured():
     st.warning("No users are set up yet. Add a `[users.<name>]` entry to `.streamlit/secrets.toml` "

@@ -9,7 +9,7 @@ import streamlit as st
 import reports
 from core import auth, pdf_export
 from reports.base import ChartSpec, Param, Report, chart_frame
-from core.site import site
+from core.site import APP_NAME, site
 from core.formatting import money_columns
 
 auth.require_login()
@@ -155,7 +155,8 @@ def show_record(rec: dict) -> None:
 
 
 # --------------------------------------------------------------------- page
-st.title("Financial reports")
+st.title(APP_NAME)
+st.caption("Financial reports from your GnuCash books")
 
 try:
     from ledger import runtime

@@ -170,21 +170,23 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
         fields[fid] = g()
         con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (fields[fid], fid, fname, 1, cust))
 
-    def bill(owner_job, field, entries):
+    def bill(owner_job, field, entries, year=2025):
         guid = g()
         con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (guid, "RB" + guid[:4], "2025-03-01 10:59:00", "2025-03-01 10:59:00", None, owner_job, None, None, None, fields[field]))
+                    (guid, "RB" + guid[:4], f"{year}-03-01 10:59:00", f"{year}-03-01 10:59:00", None, owner_job, None, None, None, fields[field]))
         for action, qty, price, acct in entries:
             con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill,b_taxable,b_taxincluded,b_taxtable,b_paytype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (g(), "2025-03-01 10:59:00", "Rent", action, qty, 1, acct, int(price * 100), 100, guid, 0, 0, None, 1))
+                        (g(), f"{year}-03-01 10:59:00", "Rent", action, qty, 1, acct, int(price * 100), 100, guid, 0, 0, None, 1))
 
-    def harvest(field, acct, bushels, price):
+    def harvest(field, acct, bushels, price, year=2025):
         guid = g()
         con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (guid, "HV" + guid[:4], "2025-10-20 10:59:00", "2025-10-20 10:59:00", None, fields[field], None, None, None, fields[field]))
+                    (guid, "HV" + guid[:4], f"{year}-10-20 10:59:00", f"{year}-10-20 10:59:00", None, fields[field], None, None, None, fields[field]))
         con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (g(), "2025-10-20 10:59:00", "Harvest", "Bushels", bushels, 1, acct, int(price * 100), 100, 0, 1, guid, "", "", 0, 0, None))
+                    (g(), f"{year}-10-20 10:59:00", "Harvest", "Bushels", bushels, 1, acct, int(price * 100), 100, 0, 1, guid, "", "", 0, 0, None))
 
+    bill(jlo_a, "F1", [("Project", 80, 190, code("424c"))], year=2024)        # last year: same field, lower rent
+    harvest("F1", code("301c"), 14000, 4.20, year=2024)                        # 175 bu/acre
     bill(jlo_a, "F1", [("Project", 80, 200, code("424c")), ("Material", 1, 500, code("424c"))])   # 2nd entry is not base rent
     bill(jlo_a, "F2", [("Project", 40, 180, code("424b"))])
     bill(jlo_b, "F3", [("Project", 50, 150, code("424c"))])

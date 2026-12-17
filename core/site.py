@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import streamlit as st
 
+APP_NAME = "Kernel Ledger"            # the dashboard itself; the farm's own name comes from [site] below
+APP_TAGLINE = "A farm dashboard for GnuCash books"
+
 _DEFAULTS = {
     "name": "Your Farm Name",
     "tagline": "Good food, grown close to home.",

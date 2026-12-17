@@ -1,6 +1,7 @@
-# Farm dashboard (GnuCash edition)
+# Kernel Ledger
 
-A Streamlit site with a public blog and about page, plus a sign-in-only reporting dashboard that reads your GnuCash books and exports PDFs.
+A farm dashboard for GnuCash books. Streamlit site with a public blog and about page, plus a sign-in-only reporting dashboard that reads your GnuCash books and exports PDFs.
+
 
 ## Run it
 
@@ -35,6 +36,33 @@ Pick a date range and (optionally) which categories to include. You get totals b
 ## Balance sheet details
 
 *Account balances* lists the accounts you hold (equipment, bank accounts, loans, grain bins) with their year-end balance, grouped like the summary, with a total for each category that matches the summary. Liabilities are negative. Zero-balance accounts are left out. Scheduled-transaction templates (GnuCash keeps them under a hidden "Template Root") are ignored everywhere because they are not real money.
+
+## Data checks
+
+Two reports under **Data checks** help you trust the numbers.
+
+**Excluded transactions** lists everything the cash-basis reports leave out, grouped by the reason: transfers between cash accounts, payments that settle invoices and bills, harvest income posted to grain inventory, journal entries that touch no cash account (depreciation, opening balances), grain inventory deductions, scheduled-transaction templates, and entries with an unreadable date. A summary table explains each reason, and the report shows that the rows kept plus the first three reasons equal every cash-basis row in the year, so nothing disappears without a stated reason.
+
+**Data validation** (owner-only, because it names vendors and landowners) runs these checks and sorts the worst first. *Fail* means a report is almost certainly wrong, *Review* means something looks off, *Info* is worth knowing:
+
+- Cash reconciles to the books, and the reports agree with each other
+- Each entry is counted once (see below)
+- Every transaction balances; nothing is parked in Imbalance or Orphan accounts
+- Every posting date is readable (an unreadable date drops a transaction out of every year) and plausible
+- Every invoice and bill is posted (unposted ones appear in no report)
+- Income and expense accounts have codes; no likely duplicate entries
+- Year-end balances have the expected sign; grain on hand is not negative
+- Lease setup is complete: terms, rent bills, harvest and prices all line up
+- 1099 vendors have an address
+- Entries outside the cash-basis reports, and scheduled-transaction templates (information)
+
+Each check runs on its own, so one that cannot run is reported and never hides the others. Every check is exercised by a test that deliberately breaks a copy of the books.
+
+### "Each entry is counted once"
+
+The original `gnucash_business_reports` cash-basis code listed each income or expense line once for every cash-type account in its transaction. A sale deposited partly to checking and partly to a card, or part cash and part on account, counted that line twice in income and expense totals. Kernel Ledger counts every line exactly once. The repeats are not hidden: they are listed under *Repeated lines (counted once)* in **Excluded transactions**, and the **Each entry is counted once** check lists the affected transactions so you can see which entries this touched. If your books have no such transactions, nothing changes.
+
+How it is verified: a test adds up the non-cash splits of every cash transaction straight from the database, with no report logic, and requires the cash-basis net flow to match to the cent for several years. The cash reconciliation then ties out exactly, apart from cash activity posted straight to harvest-income accounts (301c and 303b). Those are left out of cash-basis income on purpose, and the reconciliation check now names the amount and sends you to the Excluded transactions list.
 
 ## Graphs
 
@@ -101,7 +129,7 @@ Users in `secrets.toml` have `role = "owner"` or anything else (treated as staff
 - No files are written to disk (the old code left CSV/Excel copies of your data in the data and export folders).
 - The reporting year is an argument, not mutable state, so many browser sessions can share one `Books` object safely.
 - Account-code rules (301c, 133/134, 146/147, 9xx) live in `[farm]` settings instead of the code.
-- Deliberate fixes: 1099 and W-2 grouping no longer silently drops rows whose address line 2 or 3 is empty; grain prices use the latest bid through the end of the chosen year (identical whenever the old code found a bid that year).
+- Deliberate fixes: cash-basis lines in a transaction with more than one cash account are counted once (they were counted once per cash account); 1099 and W-2 grouping no longer silently drops rows whose address line 2 or 3 is empty; grain prices use the latest bid through the end of the chosen year (identical whenever the old code found a bid that year).
 - Not ported yet: depreciation, grain invoices, Joplin note links, elevator-load import and everything that writes to the book. Writes should stay in a separate command-line tool, never in the web app.
 
 ## Hosting: choosing how exposed to be

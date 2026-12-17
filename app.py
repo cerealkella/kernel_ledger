@@ -3,7 +3,7 @@ import logging
 import streamlit as st
 
 from core import auth
-from core.site import site
+from core.site import APP_NAME, site
 
 _audit = logging.getLogger("audit")      # who ran which report (never the data itself)
 if not _audit.handlers:
@@ -24,9 +24,9 @@ public_pages = [
 dashboard_page = None
 if auth.current_user():
     dashboard_page = st.Page("views/dashboard.py", title="Reports", icon=":material/monitoring:", url_path="reports")
-    pages = {"": public_pages, "Farm office": [dashboard_page]}
+    pages = {"": public_pages, APP_NAME: [dashboard_page]}
 else:
-    pages = {"": public_pages, "Farm office": [st.Page("views/login.py", title="Sign in", icon=":material/lock:", url_path="sign-in")]}
+    pages = {"": public_pages, APP_NAME: [st.Page("views/login.py", title="Sign in", icon=":material/lock:", url_path="sign-in")]}
 
 nav = st.navigation(pages)
 

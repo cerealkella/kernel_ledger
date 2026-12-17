@@ -405,7 +405,8 @@ def test_every_report_with_charts_renders_to_pdf():
               "expense_trend": ["Spending on the"],
               "income_expense_trend": ["Income, expenses and operating income by year"],
               "farm_cash_with_subtotals": ["Totals by category"],
-              "acres_and_production": ["Corn: yield by field", "Soybeans: total bushels by field"],
+              "acres_and_production": ["Corn: yield by field", "Soybeans: yield by field"],
+              "acres_and_production_trend": ["Corn: yield by field"],
               "expense_breakdown": ["Expense by category", "Expense by month"],
               "income_breakdown": ["Income by category", "Income by month"],
               "flexible_lease": ["Rent per acre by field"]}
@@ -521,6 +522,240 @@ def test_reports_come_from_real_data_only():
     reports.load_all()
     modules = {r.fn.__module__ for r in reports.all_reports().values()}
     assert modules == {"reports.gnucash"}, modules       # no leftover sample-data reports
+
+
+def _stand_in():
+    try:
+        import streamlit
+        streamlit.secrets["books"]["business_path"] = str(DB)
+        return True
+    except Exception:
+        print("   (skipped: needs the streamlit stand-in; run with PYTHONPATH=tests/stub)")
+        return False
+
+
+def test_field_production_and_trend():
+    fp = books.field_production(2025).set_index(["crop", "operation"])
+    assert fp.loc[("Corn", "North 80"), "bu_per_acre"] == 200 and fp.loc[("Corn", "North 80"), "total_bushels"] == 16000
+    assert fp.loc[("Corn", "Bad Lease Field"), "acres"] == 50 and fp.loc[("Corn", "Bad Lease Field"), "total_bushels"] == 0   # rent, no harvest
+    assert pd.isna(fp.loc[("Corn", "Bad Lease Field"), "bu_per_acre"])                                                  # blank, not a yield of 0
+    trend = books.production_trend(2025, 3)
+    north = trend[trend["operation"] == "North 80"].set_index("year")
+    assert list(north.index) == [2024, 2025] and north.loc[2024, "bu_per_acre"] == 175 and north.loc[2025, "bu_per_acre"] == 200
+    assert books.production_trend(2010, 2).empty
+
+
+def test_acres_and_production_reports():
+    if not _stand_in():
+        return
+    import reports
+    reports.load_all()
+    allr = reports.all_reports(role="owner")
+    res = allr["acres_and_production"].run(year=2025)
+    assert res.metrics == {"Corn acres": "190.00", "Corn bushels": "28,000.00",
+                           "Soybeans acres": "40.00", "Soybeans bushels": "2,000.00"}, res.metrics
+    assert [c.title for c in res.chart_specs()] == ["Corn: yield by field (bushels per acre)",
+                                                    "Soybeans: yield by field (bushels per acre)"]      # no total-bushel charts
+    t = allr["acres_and_production_trend"].run(year=2025, years_back=3)
+    assert list(t.tables) == ["Yield (bu/acre)", "Total bushels", "Acres"] and t.money_columns == ()
+    y = t.tables["Yield (bu/acre)"].set_index(["Crop", "Field"])
+    assert y.loc[("Corn", "North 80"), "2024"] == 175 and y.loc[("Corn", "North 80"), "2025"] == 200
+    assert t.metrics["Corn acres"] == "190.00" and "Soybeans bushels" in t.metrics
+    assert any(c.title.startswith("Corn: yield") for c in t.line_charts)
+    empty = allr["acres_and_production_trend"].run(year=2010, years_back=2)
+    assert "No rented acres" in empty.notes
+
+
+def test_excluded_transactions_account_for_every_row():
+    parts = books.excluded_transactions(2025)
+    assert list(parts) == list(books.EXCLUSION_REASONS)
+    total, kept = books.cash_basis_rows(2025)
+    left_out = sum(len(parts[r]) for r in books.CASH_BASIS_REASONS)
+    assert left_out + kept == total, "every cash-basis row is either kept or excluded for a stated reason"
+    cleaned = books.cleaned_cash_transactions(2025)
+    harvest = parts["Harvest income posted to grain inventory"]
+    assert len(harvest) == int(cleaned["account_code"].astype("string").isin(["301c", "303b"]).sum())
+    assert kept == len(cleaned) - len(harvest)
+    assert len(parts["Transfers between cash accounts"]) > 0 and len(parts["Repeated lines (counted once)"]) > 0
+    assert len(parts["Scheduled-transaction templates"]) == 12, "6 scheduled-transaction templates x 2 splits in 2025"
+    no_cash = parts["Transactions with no cash account"]
+    assert len(no_cash) > 0 and set(no_cash["Description"]) == {"Harvest"}      # grain into inventory touches no cash account
+    assert parts["Unreadable posting date"].empty                                 # no unreadable dates in the clean books
+    deductions = parts["Grain inventory deductions"]                              # inventory is cumulative: through year-end
+    assert set(deductions["Other account"]) <= set(settings.grain_deduction_names) and (pd.to_datetime(deductions["Date"]) <= "2025-12-31").all()
+    assert set(books.transactions_without_cash(2025).columns) >= {"tx_guid", "accounts", "amount"}
+
+
+def test_every_split_is_counted_once_in_the_cash_basis():
+    """Net cash-basis flow must equal the raw splits, with no pandas logic involved."""
+    con = sqlite3.connect(DB)
+    cash = "('RECEIVABLE','PAYABLE','BANK','CREDIT','CASH')"
+    for year in (2024, 2025, 2026):
+        farm = books.farm_cash_transactions(year)
+        assert not farm.duplicated("split_guid").any(), "a split appears more than once"
+        # raw truth: money-in is the negative of the non-cash splits in transactions that touch a cash account,
+        # leaving out payments and the harvest-income accounts the reports leave out on purpose
+        raw = con.execute(f"""
+            SELECT -SUM(s.value_num * 1.0 / s.value_denom) FROM splits s
+            JOIN accounts a ON a.guid = s.account_guid JOIN transactions t ON t.guid = s.tx_guid
+            WHERE t.post_date LIKE ? AND a.account_type NOT IN {cash} AND (s.action IS NULL OR s.action <> 'Payment')
+              AND (a.code IS NULL OR a.code NOT IN ('301c', '303b'))
+              AND a.parent_guid NOT IN (SELECT guid FROM accounts WHERE name = 'Template Root')
+              AND s.tx_guid IN (SELECT s2.tx_guid FROM splits s2 JOIN accounts a2 ON a2.guid = s2.account_guid
+                                WHERE a2.account_type IN {cash})""", (f"{year}-%",)).fetchone()[0]
+        assert abs(farm["amt"].sum() - raw) < 0.01, (year, farm["amt"].sum(), raw)
+    # one concrete case: a sale split across two cash accounts is income once, not twice
+    row = con.execute(f"""SELECT s.guid, s.value_num * 1.0 / s.value_denom FROM splits s JOIN accounts a ON a.guid = s.account_guid
+        JOIN transactions t ON t.guid = s.tx_guid WHERE t.description = 'Split sale' AND t.post_date LIKE '2025-%'
+          AND a.account_type = 'INCOME' AND a.code NOT IN ('301c', '303b') LIMIT 1""").fetchone()
+    con.close()
+    mine = books.farm_cash_transactions(2025)
+    one = mine[mine["split_guid"] == row[0]]
+    assert len(one) == 1 and abs(one["amt"].iloc[0] + row[1]) < 1e-9, "counted once, at its full value"
+
+
+def test_cash_reconciliation_ties_out_exactly():
+    """With each split counted once, the reconciliation difference is exactly the cash activity on harvest-income
+    accounts that the reports leave out on purpose, and nothing else."""
+    for year in (2024, 2025, 2026):
+        ok, table = books.sanity_check(year)
+        harvest = books.excluded_transactions(year)["Harvest income posted to grain inventory"]["Amount"].sum()
+        assert abs(table.iloc[-1, 1] + harvest) < 0.01, (year, table.iloc[-1, 1], harvest)
+
+
+def _problem_books():
+    """A copy of the books with eleven deliberate problems added."""
+    import shutil, uuid
+    path = tmp / "problems.gnucash"
+    shutil.copy(DB, path)
+    con = sqlite3.connect(path)
+    q1 = lambda sql, *a: con.execute(sql, a).fetchone()[0]
+    acct = lambda kind, extra="": q1(f"SELECT guid FROM accounts WHERE account_type = ? AND placeholder = 0 AND parent_guid NOT IN "
+                                     f"(SELECT guid FROM accounts WHERE name = 'Template Root') {extra} LIMIT 1", kind)
+    bank, expense, income, liability, asset = acct("BANK"), acct("EXPENSE", "AND code IS NOT NULL"), acct("INCOME"), acct("LIABILITY"), acct("ASSET")
+    stock = q1("SELECT guid FROM accounts WHERE account_type = 'STOCK' LIMIT 1")
+    usd = q1("SELECT currency_guid FROM transactions LIMIT 1")
+    g = lambda: uuid.uuid4().hex
+
+    def tx(day, desc, legs):
+        tid = g()
+        con.execute("INSERT INTO transactions VALUES (?,?,?,?,?,?)", (tid, usd, None, day, day, desc))
+        for account, value, *qty in legs:
+            q = qty[0] if qty else value
+            con.execute("INSERT INTO splits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (g(), tid, account, "", None, "n", None, value, 100, q, 100, None))
+
+    tx("2025-05-05 10:59:00", "UNBALANCED TEST", [(expense, 10000), (bank, -9000)])
+    imb = g()
+    con.execute("INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?)", (imb, "Imbalance-USD", "BANK", usd, 100, 0, None, None, "", 0, 0))
+    tx("2025-05-06 10:59:00", "IMBALANCE TEST", [(imb, 5000), (income, -5000)])
+    tx("not a date", "BAD DATE TEST", [(expense, 700), (bank, -700)])
+    tx("2099-05-05 10:59:00", "FUTURE TEST", [(expense, 800), (bank, -800)])
+    uncoded = g()
+    con.execute("INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?)", (uncoded, "Uncoded Expense", "EXPENSE", usd, 100, 0, None, None, "", 0, 0))
+    tx("2025-06-01 10:59:00", "NO CODE TEST", [(uncoded, 1500), (bank, -1500)])
+    for _ in range(2):
+        tx("2025-06-06 10:59:00", "DUP LUNCH", [(expense, 12345), (bank, -12345)])
+    tx("2025-12-30 10:59:00", "BIG OUT", [(expense, 90_000_000), (bank, -90_000_000)])
+    tx("2025-12-30 10:59:00", "LIAB PAYDOWN", [(liability, 80_000_000), (income, -80_000_000)])
+    tx("2025-12-30 10:59:00", "GRAIN OVERSHIP", [(stock, -100, -9_000_000_000), (income, 100)])
+    tx("2025-12-31 10:59:00", "DEPRECIATION TEST", [(expense, 55555), (asset, -55555)])
+    job, field = q1("SELECT guid FROM jobs WHERE id = 'JA'"), q1("SELECT guid FROM jobs WHERE id = 'F1'")
+    unposted = g()
+    con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)", (unposted, "UNPOSTED1", "2025-04-01 10:59:00", None, None, job, None, None, None, field))
+    con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill,b_taxable,b_taxincluded,b_taxtable,b_paytype) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), "2025-04-01 10:59:00", "Rent", "Project", 10, 1, expense, 100, 100, unposted, 0, 0, None, 1))
+    con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (g(), "No Address Vendor", "VX", "1099", None, None, None, None, None))
+    con.commit(); con.close()
+    return Books(GnuCashDB(path, ROOT / "ledger" / "sql"), settings)
+
+
+def test_data_validation_catches_each_problem():
+    from ledger.checks import run_checks
+    clean = {c.name: c for c in run_checks(books, 2025)}
+    for name in ("Every transaction balances", "No entries parked in Imbalance or Orphan accounts", "Every posting date is readable",
+                 "Dates are plausible", "Every invoice and bill is posted", "Grain on hand is not negative",
+                 "1099 vendors have an address", "Reports agree with each other"):
+        assert clean[name].status == "Pass", (name, clean[name])
+    once = clean["Each entry is counted once"]                         # the fixture's "Split sale" touches two cash accounts
+    con = sqlite3.connect(DB)
+    cash = "('RECEIVABLE','PAYABLE','BANK','CREDIT','CASH')"
+    expected_splits = con.execute(f"""
+        SELECT COUNT(*) FROM splits s JOIN accounts a ON a.guid = s.account_guid JOIN transactions t ON t.guid = s.tx_guid
+        WHERE s.tx_guid IN (SELECT s2.tx_guid FROM splits s2 JOIN accounts a2 ON a2.guid = s2.account_guid
+                            WHERE a2.account_type IN {cash} GROUP BY s2.tx_guid HAVING COUNT(DISTINCT a2.guid) >= 2)
+          AND a.account_type NOT IN {cash} AND (s.action IS NULL OR s.action <> 'Payment')
+          AND (a.code IS NULL OR a.code NOT IN ('301c', '303b')) AND t.post_date LIKE '2025-%'""").fetchone()[0]
+    con.close()
+    assert once.status == "Info" and once.items == expected_splits > 0, (once.items, expected_splits)    # found them all, independently
+    assert (once.detail["Cash accounts"] >= 2).all() and "counted once" in once.meaning
+    rec = clean["Cash reconciles to the books"]
+    assert rec.status == "Review" and "harvest income accounts" in rec.meaning and abs(rec.detail.iloc[-1, 1]) < 0.01   # fully explained
+    assert clean["No likely duplicate entries"].status == "Pass"          # no longer mistakes those for duplicate entries
+    assert clean["Scheduled-transaction templates"].status == "Info" and clean["Entries outside the cash-basis reports"].status == "Info"
+    lease = clean["Lease setup is complete"]
+    assert lease.status == "Review" and lease.detail["Issue"].str.contains("not valid TOML").any()        # Landowner B's notes
+
+    found = {c.name: c for c in run_checks(_problem_books(), 2025)}
+    expect = {
+        "Every transaction balances": ("Fail", "Description", "UNBALANCED TEST"),
+        "No entries parked in Imbalance or Orphan accounts": ("Review", "Account", "Imbalance-USD"),
+        "Every posting date is readable": ("Fail", "Date as stored", "not a date"),
+        "Dates are plausible": ("Review", "Description", "FUTURE TEST"),
+        "Income and expense accounts have codes": ("Review", "Account", "Uncoded Expense"),
+        "No likely duplicate entries": ("Review", "Description", "DUP LUNCH"),
+        "Every invoice and bill is posted": ("Review", "Number", "UNPOSTED1"),
+        "Grain on hand is not negative": ("Review", "Account", None),
+        "1099 vendors have an address": ("Review", "Vendor", "No Address Vendor"),
+        "Entries outside the cash-basis reports": ("Info", "Description", "DEPRECIATION TEST"),
+    }
+    for name, (status, column, value) in expect.items():
+        check = found[name]
+        assert check.status == status, (name, check.status)
+        assert check.items > 0 and check.detail is not None and len(check.detail) == check.items
+        if value:
+            assert value in set(check.detail[column]), (name, check.detail)
+    assert abs(found["Every transaction balances"].detail["Out of balance by"].iloc[0] - 10.0) < 1e-6
+    assert found["No likely duplicate entries"].detail["Times"].max() == 2
+    signs = found["Year-end balances have the expected sign"]
+    assert signs.status == "Review" and {"Cash", "Liabilities"} <= set(signs.detail["Category"])
+    statuses = [c.status for c in run_checks(_problem_books(), 2025)]
+    assert statuses == sorted(statuses, key=lambda x: {"Fail": 0, "Review": 1, "Info": 2, "Pass": 3}[x]), "worst first"
+
+
+def test_one_broken_check_does_not_hide_the_others():
+    import ledger.checks as checks
+    original = list(checks.ALL_CHECKS)
+    def explodes(b, year):
+        raise RuntimeError("boom")
+    try:
+        checks.ALL_CHECKS.append(explodes)
+        results = checks.run_checks(books, 2025)
+    finally:
+        checks.ALL_CHECKS[:] = original
+    broken = [c for c in results if "could not run" in c.meaning]
+    assert len(broken) == 1 and broken[0].status == "Review" and len(results) == len(original) + 1
+
+
+def test_data_check_reports_render():
+    if not _stand_in():
+        return
+    import io
+    import reports
+    from core import pdf_export
+    from core.pdf_export import Section
+    from datetime import datetime
+    reports.load_all()
+    allr = reports.all_reports(role="owner")
+    assert "excluded_transactions" in reports.all_reports(role="staff") and "data_validation" not in reports.all_reports(role="staff")
+    for rid in ("excluded_transactions", "data_validation"):
+        res = allr[rid].run(year=2025)
+        assert next(iter(res.tables)) in ("Summary", "Checks")
+        sec = Section(rid, "", {}, datetime.now(), res.metrics, res.tables, res.notes)
+        assert pdf_export.build_pdf([sec], business="Test Farm")
+    summary = allr["excluded_transactions"].run(year=2025).tables["Summary"]
+    assert list(summary["Reason"]) == list(books.EXCLUSION_REASONS)
+    assert set(allr["data_validation"].run(year=2025).metrics) == {"Fail", "Review", "Info", "Passed"}
 
 
 def test_lease_blank_bonus_when_no_price():

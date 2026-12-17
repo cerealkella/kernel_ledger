@@ -75,6 +75,145 @@ class Books:
         df = self.db.df("SELECT DISTINCT CAST(substr(post_date, 1, 4) AS INTEGER) AS y FROM transactions ORDER BY y DESC")
         return [int(y) for y in df["y"].dropna() if y > 1900]
 
+    # ------------------------------------------------------- data-check helpers
+    def template_guids(self) -> list[str]:
+        acc = self.accounts()
+        return acc.index[acc["is_template"]].tolist()
+
+    def _sql_with(self, name: str, **markers: tuple[str, dict]) -> tuple[str, dict]:
+        """Load a .sql file and fill its /*MARKER*/ spots with generated IN (...) placeholders.
+
+        Only generated placeholder names (:t0, :t1, ...) are ever written into the SQL text; the
+        values travel separately as bound parameters.
+        """
+        sql, params = self.db.sql(name), {}
+        for marker, (fragment, bound) in markers.items():
+            sql = sql.replace(f"/*{marker}*/", fragment)
+            params.update(bound)
+        return sql, params
+
+    def template_splits(self) -> pd.DataFrame:
+        sql, params = self._sql_with("template_splits.sql", TEMPLATES=in_clause(self.template_guids(), "tg"))
+        return self.db.df(sql, params, parse_dates={"post_date": _ISO})
+
+    def unbalanced_transactions(self) -> pd.DataFrame:
+        df = self.db.df_from_file("unbalanced_transactions.sql", parse_dates={"post_date": _ISO})
+        return df[~df["tx_guid"].isin(set(self.template_splits()["tx_guid"]))]
+
+    def imbalance_accounts(self) -> pd.DataFrame:
+        return self.db.df_from_file("imbalance_accounts.sql", {"imbalance": "Imbalance%", "orphan": "Orphan%"})
+
+    def transaction_dates(self) -> pd.DataFrame:
+        """Every transaction with its posting date parsed; unreadable dates come back as NaT in `date`."""
+        df = self.db.df_from_file("transaction_dates.sql")
+        df["date"] = pd.to_datetime(df["post_date"], format="ISO8601", errors="coerce")
+        return df
+
+    def transactions_without_cash(self, year: int = 0) -> pd.DataFrame:
+        """Transactions that no cash-basis report can see (they touch no bank, cash, card, A/R or A/P account)."""
+        sql, params = self._sql_with("transactions_without_cash.sql",
+                                     CASH_TYPES=in_clause(CASH_TYPES, "ct"),
+                                     TEMPLATES=in_clause(self.template_guids(), "tg"))
+        params["start"] = f"{year}-01-01" if year else "0000-01-01"
+        params["end"] = f"{year + 1}-01-01" if year else "9999-12-31"
+        return self.db.df(sql, params, parse_dates={"post_date": _ISO})
+
+    def vendors_missing_1099_address(self) -> pd.DataFrame:
+        return self.db.df_from_file("vendors_missing_address.sql", {"pattern": "%1099%"})
+
+    # ----------------------------------------------------- excluded transactions
+    EXCLUSION_REASONS = {
+        "Transfers between cash accounts": "Money moving between your own bank, cash, card, A/R or A/P accounts is not income or expense.",
+        "Payments (A/R and A/P settlements)": "Payments that settle an invoice or bill. The invoice or bill itself is what counts.",
+        "Repeated lines (counted once)": "A transaction that touches two or more cash accounts lists each income or expense line once per cash account. Only the first is counted, so the line is not counted twice.",
+        "Harvest income posted to grain inventory": "Harvest is recorded in grain inventory, not as cash income, so it is left out of cash-basis income.",
+        "Transactions with no cash account": "Journal entries that touch no bank, cash, card, A/R or A/P account (for example depreciation or opening balances).",
+        "Grain inventory deductions": "Basis, hedging, checkoff and similar entries are not counted when grain on hand is valued. Inventory is cumulative, so this lists every such entry through the end of the year.",
+        "Scheduled-transaction templates": "GnuCash keeps scheduled transactions in hidden template accounts. They are not real money.",
+        "Unreadable posting date": "These cannot be placed in any year, so no year-based report can include them.",
+    }
+
+    CASH_BASIS_REASONS = ("Transfers between cash accounts", "Payments (A/R and A/P settlements)",
+                          "Repeated lines (counted once)", "Harvest income posted to grain inventory")
+
+    def excluded_transactions(self, year: int) -> dict[str, pd.DataFrame]:
+        """Everything the cash-basis reports leave out for `year`, grouped by the reason.
+
+        Cash-basis rows are one side of a transaction, so a transfer shows once per side.
+        The first four reasons plus the rows the reports keep add up to every cash-basis row in the year.
+        """
+        def tidy(df: pd.DataFrame) -> pd.DataFrame:
+            out = pd.DataFrame({"Date": df["post_date"].dt.date, "Description": df["description"],
+                                "Account": df["account_name"], "Other account": df["src_name"],
+                                "Amount": df["amt"], "Memo": df["memo"]})
+            return out.sort_values("Date", kind="stable").reset_index(drop=True)
+
+        base = self.all_cash_transactions(year)
+        base = base[base["post_date"].dt.year == year] if year else base
+        transfer = base["account_guid"].isin(set(self.guids_of_types(CASH_TYPES)))
+        payment = ~transfer & (base["split_action"] == "Payment")
+        repeated = ~transfer & ~payment & base.duplicated("split_guid")        # same split, listed again for another cash account
+        harvest = ~transfer & ~payment & ~repeated & base["account_code"].astype("string").isin(list(self.s.harvest_income_codes))
+
+        stock = self.stock(year)
+        stock = stock[stock["src_name"].isin(self.s.grain_deduction_names)]
+        stock_rows = pd.DataFrame({"Date": stock["post_date"].dt.date, "Description": stock["description"],
+                                   "Account": stock["account_name"], "Other account": stock["src_name"],
+                                   "Amount": stock["amt"], "Memo": stock["memo"]}).reset_index(drop=True)
+
+        no_cash = self.transactions_without_cash(year)
+        no_cash = pd.DataFrame({"Date": no_cash["post_date"].dt.date, "Description": no_cash["description"],
+                                "Account": no_cash["accounts"], "Other account": "", "Amount": no_cash["amount"],
+                                "Memo": ""})
+        templates = self.template_splits()
+        if year:
+            templates = templates[templates["post_date"].dt.year == year]
+        templates = pd.DataFrame({"Date": templates["post_date"].dt.date, "Description": templates["description"],
+                                  "Account": templates["account"], "Other account": "", "Amount": templates["amount"],
+                                  "Memo": templates["memo"]})
+        dates = self.transaction_dates()
+        bad = dates[dates["date"].isna()]
+        bad = pd.DataFrame({"Date": bad["post_date"].astype("string"), "Description": bad["description"],
+                            "Account": "", "Other account": "", "Amount": np.nan, "Memo": ""})
+
+        found = {"Transfers between cash accounts": tidy(base[transfer]),
+                 "Payments (A/R and A/P settlements)": tidy(base[payment]),
+                 "Repeated lines (counted once)": tidy(base[repeated]),
+                 "Harvest income posted to grain inventory": tidy(base[harvest]),
+                 "Transactions with no cash account": no_cash.reset_index(drop=True),
+                 "Grain inventory deductions": stock_rows,
+                 "Scheduled-transaction templates": templates.reset_index(drop=True),
+                 "Unreadable posting date": bad.reset_index(drop=True)}
+        return {reason: found[reason] for reason in self.EXCLUSION_REASONS}
+
+    def cash_basis_rows(self, year: int) -> tuple[int, int]:
+        """(rows in the year's cash-basis data, rows the reports keep) for checking the exclusions add up."""
+        base = self.all_cash_transactions(year)
+        total = int((base["post_date"].dt.year == year).sum()) if year else len(base)
+        return total, len(self.farm_cash_transactions(year))
+
+    # --------------------------------------------------- production over time
+    def field_production(self, year: int) -> pd.DataFrame:
+        """One row per crop and field: acres rented, bushels harvested, and bushels per acre.
+        Fields with rent but no harvest yet are included (bushels 0)."""
+        acres = self.rented_acres(year).groupby(["crop", "operation"], as_index=False)["acres"].sum()
+        prod = self.production(year).groupby(["crop", "operation"], as_index=False)["total_bushels"].sum()
+        df = acres.merge(prod, on=["crop", "operation"], how="outer")
+        df[["acres", "total_bushels"]] = df[["acres", "total_bushels"]].fillna(0.0)
+        df["bu_per_acre"] = (df["total_bushels"] / df["acres"].replace(0, np.nan)).round(2)
+        df.loc[df["total_bushels"] == 0, "bu_per_acre"] = np.nan        # not harvested yet: no yield, not a yield of zero
+        return df
+
+    def production_trend(self, year: int, years_back: int) -> pd.DataFrame:
+        """field_production for each of the last N years, stacked, with a `year` column."""
+        frames = []
+        for y in range(year - years_back + 1, year + 1):
+            frame = self.field_production(y)
+            if len(frame):
+                frames.append(frame.assign(year=y))
+        cols = ["year", "crop", "operation", "acres", "total_bushels", "bu_per_acre"]
+        return pd.concat(frames, ignore_index=True)[cols] if frames else pd.DataFrame(columns=cols)
+
     # --------------------------------------------------------------- accounts
     def accounts(self) -> pd.DataFrame:
         """Account table indexed by guid, with parent chain, finpack category, crop."""
@@ -278,12 +417,20 @@ class Books:
     def all_cash_transactions(self, year=0) -> pd.DataFrame:
         return self.fetch_transactions(CASH_TYPES, True, year).reset_index().sort_values("post_date")
 
-    def cleaned_cash_transactions(self, year=0) -> pd.DataFrame:
-        """Cash transactions without account-to-account transfers or A/R, A/P payments."""
+    def _cleaned_with_repeats(self, year=0) -> pd.DataFrame:
+        """Cash transactions without account-to-account transfers or A/R, A/P payments.
+
+        A split is listed once for every cash-type account in its transaction, so a line in a transaction that
+        touches two cash accounts (checking plus a card, say) appears twice here.
+        """
         tx = self.all_cash_transactions(year).drop(columns="qty")
         keep = ~tx["account_guid"].isin(self.guids_of_types(CASH_TYPES))
         keep &= tx["split_action"] != "Payment"
         return filter_by_year(tx[keep], "post_date", year)
+
+    def cleaned_cash_transactions(self, year=0) -> pd.DataFrame:
+        """The same, with every split counted exactly once (the repeat per extra cash account is dropped)."""
+        return self._cleaned_with_repeats(year).drop_duplicates("split_guid")
 
     def farm_cash_transactions(self, year=0) -> pd.DataFrame:
         tx = self.cleaned_cash_transactions(year)
