@@ -11,7 +11,7 @@ from core import auth, pdf_export
 from reports.base import ChartSpec, Param, Report, chart_frame
 from core.site import APP_NAME, site
 from core.formatting import money_columns
-from core.sparkline import drop_series_columns, scale_row, series_columns
+from core.sparkline import NEG, POS, drop_series_columns, series_columns, svg_bars
 
 auth.require_login()
 reports.load_all()
@@ -137,10 +137,10 @@ def show_record(rec: dict) -> None:
         config = {}
         for col in df.columns:
             if col in bars:
-                mixed = df[col].map(lambda v: min(v) < 0 < max(v)).any()
-                config[col] = st.column_config.BarChartColumn(
-                    help="One bar per year, oldest first. Scaled to this row's largest year.",
-                    y_min=-1 if mixed else 0, y_max=1)
+                config[col] = st.column_config.ImageColumn(
+                    help="One bar per year, oldest first, the chosen year last. Green above the line is income, "
+                         "red below it is expense. Each row is scaled to its own largest year; hover a bar for its amount.",
+                    width=112)
             elif str(col) in dollars:
                 config[col] = st.column_config.NumberColumn(format="dollar")      # $1,234.50
             elif pd.api.types.is_float_dtype(df[col]):
@@ -151,9 +151,11 @@ def show_record(rec: dict) -> None:
         with st.container(border=True):
             st.subheader(view.title)
             if view.trend is not None and len(view.trend):
-                chart = view.trend.assign(year=view.trend["year"].astype(str))
+                chart = pd.DataFrame({"year": view.trend["year"].astype(str),
+                                      "Income": view.trend["amount"].clip(lower=0),
+                                      "Expense": view.trend["amount"].clip(upper=0)})
                 st.markdown(f"**{view.trend_title or 'By year'}**")
-                st.bar_chart(chart, x="year", y="amount")
+                st.bar_chart(chart, x="year", y=["Income", "Expense"], color=[POS, NEG], stack=True)     # green above the line, red below
             for tname, tdf in view.tables.items():
                 st.markdown(f"**{tname}**")
                 st.dataframe(tdf, width="stretch", hide_index=True, column_config={
@@ -166,8 +168,8 @@ def show_record(rec: dict) -> None:
         df = result.tables[name]
         drill = result.drilldown if result.drilldown and result.drilldown.table == name else None
         shown = df.copy()
-        for col in series_columns(shown):          # scale each row to its own largest year for the bars
-            shown[col] = shown[col].map(scale_row)
+        for col in series_columns(shown):          # drawn as small images, scaled to each row's own largest year
+            shown[col] = shown[col].map(svg_bars)
         kwargs = {}
         if drill:
             st.caption(drill.hint)

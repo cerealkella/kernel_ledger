@@ -28,7 +28,8 @@ CREATE TABLE prices(guid TEXT, commodity_guid TEXT, currency_guid TEXT, date TEX
 CREATE TABLE customers(guid TEXT, name TEXT, id TEXT, notes TEXT);
 CREATE TABLE vendors(guid TEXT, name TEXT, id TEXT, notes TEXT, addr_addr1 TEXT, addr_addr2 TEXT, addr_addr3 TEXT,
   addr_addr4 TEXT, addr_phone TEXT);
-CREATE TABLE jobs(guid TEXT, id TEXT, name TEXT, owner_type INT, owner_guid TEXT);
+CREATE TABLE jobs(guid TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', active INT NOT NULL DEFAULT 1,
+  owner_type INT, owner_guid TEXT);
 CREATE TABLE invoices(guid TEXT, id TEXT, date_opened TEXT, date_posted TEXT, notes TEXT, owner_guid TEXT,
   billing_id TEXT, post_txn TEXT, post_lot TEXT, billto_guid TEXT);
 CREATE TABLE entries(guid TEXT, date TEXT, description TEXT, action TEXT, quantity_num INT, quantity_denom INT,
@@ -146,8 +147,8 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
     con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (vend, "Acme Seed Co", "V1", "tracked for 1099", "1 Main St", None, None, None, "555"))
     con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (g(), "Bare Vendor", "V2", "1099", "9 Elm", "Suite 2", "Town", None, None))
     con.execute("INSERT INTO customers VALUES (?,?,?,?)", (cust, "Coop", "C1", None))
-    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (job_v, "J1", "North Farm", 2, vend))
-    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (job_c, "J2", "Elevator", 1, cust))
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (job_v, "J1", "North Farm", 2, vend))
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (job_c, "J2", "Elevator", 1, cust))
     exp_acct = expense[0]
     inv_b, inv_i = g(), g()
     con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)", (inv_b, "B1", "2025-02-01 10:59:00", "2025-02-02 10:59:00", None, job_v, None, None, None, job_v))
@@ -163,12 +164,12 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
     terms_ok = "[Vendor_Details]\nReceive_1099 = true\nMin = 150\nMax = 250\nCorn = 33\nSoybeans = 40\n"
     con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (lo_a, "Landowner A", "LA", terms_ok, "1 Rd", None, None, None, None))
     con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (lo_b, "Landowner B", "LB", "[Vendor_Details\nbroken = ", "2 Rd", None, None, None, None))
-    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (jlo_a, "JA", "Lease A", 2, lo_a))
-    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (jlo_b, "JB", "Lease B", 2, lo_b))
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (jlo_a, "JA", "Lease A", 2, lo_a))
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (jlo_b, "JB", "Lease B", 2, lo_b))
     fields = {}
     for fid, fname in (("F1", "North 80"), ("F2", "South 40"), ("F3", "Bad Lease Field")):
         fields[fid] = g()
-        con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (fields[fid], fid, fname, 1, cust))
+        con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (fields[fid], fid, fname, 1, cust))
 
     def bill(owner_job, field, entries, year=2025):
         guid = g()
@@ -197,9 +198,9 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
     lo_c, jlo_c = g(), g()
     con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (lo_c, "Landowner C", "LC",
                 "[Vendor_Details]\nMin = 120\nMax = 230\nCorn = 35\n", "3 Rd", None, None, None, None))
-    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (jlo_c, "JC", "Lease C", 2, lo_c))
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (jlo_c, "JC", "Lease C", 2, lo_c))
     fields["F4"] = g()
-    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", (fields["F4"], "F4", "East 60", 1, cust))
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (fields["F4"], "F4", "East 60", 1, cust))
     bill(jlo_c, "F4", [("Project", 60, 190, code("424c"))])
     harvest("F4", code("301c"), 12000, 4.50)       # 200 bu/acre
 
@@ -227,6 +228,14 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
     contract("C1002", date(2025, 12, 1), 500, 4.6)                                                       # open, no delivery end
     contract("C0999", date(2024, 11, 5), 200, 4.0, end="2024-11-15", paid=800.0)
 
+    # ---- asset jobs (for cost of ownership): Job ID = account code ----
+    def asset_job(job_id, job_name, owner=cust):
+        con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (g(), job_id, job_name, 2, owner))
+    asset_job("156p", "GripTrac HD321")                 # two accounts share 156p: the name picks the right one
+    asset_job("157a", "Auger  Swinger ")                # same account, name differs only in spacing
+    asset_job("156l", "Brent 880 Grain Cart")
+    asset_job("old-7", "JD 608c 8-Row Corn Head")       # stale id, matched by name
+    asset_job("156qq", "Nothing Matches This")          # looks like an asset code, no account: reported
     emp_acct = acc[acc.code.fillna("").str.startswith("54")].guid.tolist()
     labor = acc[acc.code == "510"].guid.tolist()
     con.execute("INSERT INTO employees VALUES (?,?,?,?,?)", (g(), "E1", "Pat Example", "5 Oak", None))

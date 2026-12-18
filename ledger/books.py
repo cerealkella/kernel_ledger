@@ -595,7 +595,7 @@ class Books:
         acc = self.accounts()
         acc = acc[~acc["is_template"]]
         if "placeholder" in acc:
-            acc = acc[acc["placeholder"].astype(str) != "1"]
+            acc = acc[pd.to_numeric(acc["placeholder"], errors="coerce").fillna(0) != 1]     # 1, 1.0 or "1" all mean placeholder
         mask = acc["code"].fillna("").astype(str).str.startswith(tuple(self.s.depreciation_prefixes))
         acc = acc[mask]
         names = self.accounts()["name"]

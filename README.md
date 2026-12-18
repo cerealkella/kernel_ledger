@@ -84,7 +84,8 @@ ReportResult(
 ## Trend bars and click-through (Summary by account, Summary by finpack category)
 
 Both reports have a **Trend** column: one small bar per year (oldest first, the chosen year last), like the
-great_tables bars in the old reports. Choose how many years with *Years in trend* (default 4). Bars are scaled to
+great_tables bars in the old reports. Positive years (income) are green and rise above a line; negative years
+(expenses) are red and hang below it; years with nothing are grey. Choose how many years with *Years in trend* (default 4). Bars are scaled to
 each row's own largest year, so they show the shape of the trend, not the size; exact figures are in the
 **Amounts by year** tab. In PDFs the bars are drawn in the table and the chosen year is the dark bar.
 
@@ -128,6 +129,38 @@ books, kept out of git). The dashboard still never writes to GnuCash. Only the o
 * Every add, change and delete is written to a change log in the register and to the audit log.
 * Back the file up with your other data. Disposals follow the convention for the year of sale. This is a working
   schedule, not tax advice: check it against your return and with your preparer.
+
+## Tidying account codes (tools/normalize_codes.py)
+
+Keeps each 3-digit base and gives every equipment account a numbered suffix, so `156f`, `156gg` and two different `156p`
+accounts become `156-01`, `156-02`, `156-03`, `156-04`. Oldest first transaction gets the lowest number.
+
+    python tools/normalize_codes.py /path/to/business.gnucash --out ~/code-plan      # default bases 156 157 158 162
+
+It opens the book read-only and writes `code_mapping.csv` (review this), `skipped.csv`, `apply_codes.sql`, `undo_codes.sql` and
+`update_register.sql`. To apply: close GnuCash, copy the `.gnucash` file, run `sqlite3 copy.gnucash < apply_codes.sql`, open the
+copy in GnuCash, check it, then switch to it. Each UPDATE only runs if the account still has its old code, and `undo_codes.sql`
+puts everything back. `update_register.sql` refreshes the code shown beside linked assets in the depreciation register
+(the link itself is by GUID, so nothing breaks if you skip it).
+
+### Asset jobs (cost of ownership)
+
+If each asset also has a job (Job ID = account code) so repairs can be invoiced to it, the same run plans the jobs:
+
+* `apply_jobs.sql` renames each asset's job to the new code, and creates a job (ID = code, name = account name, active) for any
+  equipment account that has none. Accounts that share an old code (two `156p`s) are told apart by the job's name; a job whose
+  ID matches no code is matched by name and flagged. A job is never matched to two accounts.
+* New jobs get the owner your existing asset jobs have. If those disagree, or none exist, the tool stops and asks for
+  `--owner customer:ID` or `--owner vendor:ID`. Other options: `--no-new-jobs`, `--no-jobs`.
+* `jobs_review.csv` lists every loose match, every decision it would not make for you, and jobs that look like equipment codes but belong to no account.
+* Run `apply_jobs.sql` on the same copy as `apply_codes.sql`, in either order. Each statement checks first, so repeating it does nothing.
+  `undo_jobs.sql` renames back and removes the jobs it created, unless something has been invoiced to them.
+* Invoices stay attached to their jobs (they link by GUID), but reports and screens will show the new Job ID.
+
+Left alone on purpose: bare-base parents (156, 158 ...), every income and expense account (the crop letters in 301c, 303b,
+424b/c, and the harvest and lease logic depend on them), grain (133/134), prepaid, stock (167) and the 9xx non-farm accounts. The tool refuses to
+run if a change would touch a code in your report settings. Run it again later and it numbers only the new accounts, continuing
+after the highest. Reports total the same before and after; this is tested.
 
 ## Cash transactions with subtotals
 

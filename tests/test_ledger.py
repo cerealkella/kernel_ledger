@@ -797,10 +797,22 @@ def test_row_details_add_up_to_the_row():
 def test_sparkline_scaling():
     from core.sparkline import scale_row, series_columns
     assert scale_row([1, 2, 4]) == [0.25, 0.5, 1.0]
-    assert scale_row([-1, -2]) == [0.5, 1.0]
+    assert scale_row([-1, -2]) == [-0.5, -1.0]                 # expenses stay negative: drawn below the axis
     assert scale_row([-2, 4]) == [-0.5, 1.0] and scale_row([0, 0]) == [0.0, 0.0]
     df = pd.DataFrame({"a": [1, 2], "t": [[1.0, 2.0], [3.0, 4.0]]})
     assert series_columns(df) == ["t"]
+    from core.sparkline import NEG, NEG_SOFT, POS, POS_SOFT, svg_bars
+    import base64
+    svg = lambda v: base64.b64decode(svg_bars(v).split(",", 1)[1]).decode()
+    inc, exp, mix = svg([1, 2, 4]), svg([-1, -2, -4]), svg([-3, 5, 2])
+    assert POS in inc and NEG not in inc and NEG_SOFT not in inc          # income: all green
+    assert svg([0, 0, -3]).count('fill="#C5CCC0"') == 2                    # empty years are grey, not green
+    assert NEG in exp and POS not in exp and POS_SOFT not in exp          # expenses: all red
+    assert POS in mix and NEG_SOFT in mix and "<line" in mix              # mixed: both colours with an axis line
+    import re
+    ys = lambda t: [(float(y), float(h)) for y, h in re.findall(r'<rect x="[\d.]+" y="([\d.]+)" width="[\d.]+" height="([\d.]+)"', t)]
+    assert all(y + h <= 30.01 and y > 0 for y, h in ys(inc)) and ys(inc)[-1][0] < ys(inc)[0][0]   # later bars taller
+    assert all(y < 2 for y, h in ys(exp) if h > 20) and all(y >= 1 for y, h in ys(exp))            # hang from the top
 
 
 def test_trend_and_grain_reports_render():
@@ -980,6 +992,243 @@ def test_gnucash_assets_default_to_fully_depreciated():
     assert d.validate(d.Asset(name="x", cost=1.0, date_in_service=date(2020, 1, 1), section_179=1.0))
     sold = d.Asset(name="Sold", cost=10000.0, date_in_service=date(2012, 1, 1), disposed_date=date(2025, 8, 1), sale_price=4000.0)
     assert d.dispositions([sold], 2025).iloc[0]["Gain or loss"] == 4000
+
+
+def test_code_normalizer_plan_apply_undo():
+    import shutil
+    from ledger import code_normalizer as cn
+    from ledger import depreciation as d
+    accts = books.accounts()
+    firsts = books.first_transaction_dates(accts.index.tolist())
+    plan = cn.plan(accts, firsts)
+    t = plan.table
+    assert len(t) > 20 and not cn.problems(t, accts, settings)
+    # base kept; new codes unique; only in-scope leaf assets; bare-base parents untouched
+    assert (t["new_code"].str[:3] == t["old_code"].str[:3]).all() and t["new_code"].is_unique
+    assert t["new_code"].str.match(r"^\d{3}-\d{2}$").all() and t["base"].isin(cn.DEFAULT_BASES).all()
+    assert (accts.loc[t["guid"], "account_type"] == "ASSET").all(), accts.loc[t["guid"], "account_type"].value_counts().to_dict()
+    assert (pd.to_numeric(accts.loc[t["guid"], "placeholder"]) == 0).all()
+    assert not set(plan.table["guid"]) & set(plan.skipped["guid"]) and (plan.skipped["code"].str.len() == 3).all()
+    # oldest first transaction gets the lowest number within a base
+    for base, g in t.groupby("base"):
+        dated = g.dropna(subset=["first_transaction"])
+        assert list(dated["first_transaction"]) == sorted(dated["first_transaction"])
+    # the duplicate 156p / 156r / 162ff codes in the real tree are resolved
+    assert t["old_code"].duplicated().any() and not accts.loc[t["guid"], "code"].isin(t["new_code"]).any()
+    # nothing the reports key on changes
+    assert not set(t["old_code"]) & {*settings.harvest_income_codes, *settings.lease_rent_codes}
+    assert not t["old_code"].str.startswith(("133", "134", "146", "147", "9")).any()
+
+    # apply the generated SQL to a copy: amounts by account are identical, only codes differ
+    copy = tmp / "renumbered.gnucash"
+    shutil.copy(DB, copy)
+    before = books.summary_by_account(2025)
+    con = sqlite3.connect(copy)
+    con.executescript(cn.apply_sql(t))
+    assert con.execute("SELECT COUNT(*) FROM accounts WHERE code LIKE '___-__'").fetchone()[0] == len(t)
+    con.commit(); con.close()
+    b2 = Books(GnuCashDB(copy, ROOT / "ledger" / "sql"), settings)
+    after = b2.summary_by_account(2025)
+    assert abs(before["Amount"].sum() - after["Amount"].sum()) < 0.005
+    by_name = lambda df: df.groupby("Account")["Amount"].sum().round(2)
+    assert (by_name(before) == by_name(after)).all()
+    assert after["Code"].astype(str).str.contains("-").any()
+    assert set(b2.accounts()["name"]) == set(accts["name"]) and len(b2.accounts()) == len(accts)
+    # a second run finds nothing left to do, and running the same script again changes nothing
+    again = cn.plan(b2.accounts(), b2.first_transaction_dates(b2.accounts().index.tolist()))
+    assert again.empty and again.kept == len(t)
+    con = sqlite3.connect(copy); con.executescript(cn.apply_sql(t)); con.commit()
+    assert con.execute("SELECT COUNT(*) FROM accounts WHERE code LIKE '___-__'").fetchone()[0] == len(t)
+    # undo restores every original code
+    con.executescript(cn.undo_sql(t)); con.commit(); con.close()
+    restored = Books(GnuCashDB(copy, ROOT / "ledger" / "sql"), settings).accounts()
+    assert (restored["code"].fillna("") == accts["code"].fillna("")).all()
+    # new accounts later continue the numbering
+    c2 = accts.copy()
+    c2.loc["newguid"] = c2.loc[t["guid"].iloc[0]]
+    c2.loc["newguid", ["code", "name"]] = ["156z", "Brand new"]
+    c2.loc[t["guid"], "code"] = t["new_code"].to_numpy()
+    nxt = cn.plan(c2, firsts)
+    assert list(nxt.table["old_code"]) == ["156z"] and nxt.table["new_code"].iloc[0] == f"156-{(t[t.base == '156'].shape[0] + 1):02d}"
+    # the register's stored code is refreshed by GUID
+    store = d.DepreciationStore(tmp / "reg_norm.sqlite")
+    row = t.iloc[0]
+    store.add(d.Asset(name="x", cost=1000.0, date_in_service=__import__("datetime").date(2020, 1, 1), account_guid=row["guid"], account_code=row["old_code"]), "owner")
+    con = sqlite3.connect(tmp / "reg_norm.sqlite"); con.executescript(cn.register_sql(t)); con.commit(); con.close()
+    assert store.assets()[0].account_code == row["new_code"]
+
+
+def test_placeholder_flag_may_be_float():
+    from ledger import code_normalizer as cn
+    accts = books.accounts().copy()
+    accts["placeholder"] = accts["placeholder"].astype(float)            # what a NULL in the column does
+    firsts = books.first_transaction_dates(accts.index.tolist())
+    t = cn.plan(accts, firsts).table
+    assert len(t) and (pd.to_numeric(accts.loc[t["guid"], "placeholder"]) == 0).all()
+    parent = accts[(accts["code"] == "156") & (accts["placeholder"] == 1)].index[0]
+    accts.loc[parent, "code"] = "156zz"                                 # a placeholder with a suffix must still be skipped
+    again = cn.plan(accts, firsts)
+    assert parent not in set(again.table["guid"]) and "placeholder account" in set(again.skipped["reason"])
+
+
+def test_code_normalizer_refuses_unsafe_scope():
+    from ledger import code_normalizer as cn
+    accts = books.accounts()
+    firsts = books.first_transaction_dates(accts.index.tolist())
+    for bases in (("133",), ("134",)):                      # grain inventory is used by the reports: must be blocked
+        plan = cn.plan(accts, firsts, bases)
+        if not plan.empty:
+            assert cn.problems(plan.table, accts, settings)
+    # a plan that would collide with an existing code is reported
+    t = cn.plan(accts, firsts).table.copy()
+    t.loc[t.index[0], "new_code"] = t.loc[t.index[1], "new_code"]
+    assert any("same new code" in p for p in cn.problems(t, accts, settings))
+    # names with quotes or line breaks can't put anything into the script
+    t2 = t.copy(); t2.loc[t2.index[0], "name"] = "O'Brien\nDROP TABLE accounts;\r--\u2028DELETE FROM splits;"
+    for script in (cn.apply_sql(t2), cn.undo_sql(t2)):
+        for line in script.splitlines():
+            assert line.startswith(("--", "UPDATE", "BEGIN", "COMMIT", "SELECT")) or not line, line
+        assert all("DROP TABLE" not in ln.split("--")[0] and "DELETE" not in ln.split("--")[0] for ln in script.splitlines())
+    t3 = t.copy(); t3.loc[t3.index[0], "old_code"] = "156'; DROP TABLE accounts; --"
+    assert "156''; DROP TABLE accounts; --" in cn.apply_sql(t3)                  # quoted as data
+
+
+def _job_rows(path):
+    con = sqlite3.connect(path)
+    rows = sorted(con.execute("SELECT guid, id, name, reference, active, owner_type, owner_guid FROM jobs").fetchall())
+    con.close()
+    return rows
+
+
+def test_asset_jobs_follow_account_codes():
+    import shutil
+    from ledger import code_normalizer as cn
+    accts = books.accounts()
+    firsts = books.first_transaction_dates(accts.index.tolist())
+    plan = cn.plan(accts, firsts)
+    jobs = books.db.df("SELECT guid, id, name, owner_type, owner_guid FROM jobs")
+    cols = books.db.df("PRAGMA table_info(jobs)")
+    owners = {2: set(books.db.df("SELECT guid FROM customers")["guid"]), 4: set(books.db.df("SELECT guid FROM vendors")["guid"])}
+    jp = cn.jobs_plan(plan, jobs, cols, owners)
+    assert not jp.problems and jp.owner is not None and jp.owner[0] == 2
+    a = jp.actions.set_index("account")
+    # two accounts share 156p: the job named GripTrac goes with GripTrac, the other account gets a new job
+    t = plan.table.set_index("name")
+    assert a.loc["GripTrac HD321", "action"] == "rename" and a.loc["GripTrac HD321", "new_id"] == t.loc["GripTrac HD321", "new_code"]
+    assert a.loc["JD 9510R Tractor", "action"] == "create"
+    assert a.loc["Auger Swinger", "action"] == "rename"                              # spacing in the name does not matter
+    assert a.loc["JD 608c 8-Row Corn Head", "action"] == "rename" and "name" in " ".join(jp.review["note"])   # stale ID, matched by name
+    assert "156qq" in set(jp.review["job_id"]) and "156qq" not in set(jp.actions["old_id"])                      # orphan reported, not touched
+    assert len(a) == len(plan.table) and jp.actions["new_id"].is_unique and jp.actions["job_guid"].is_unique
+
+    copy = tmp / "jobs.gnucash"
+    shutil.copy(DB, copy)
+    before = _job_rows(copy)
+    con = sqlite3.connect(copy)
+    con.executescript(cn.apply_sql(plan.table)); con.executescript(cn.jobs_apply_sql(jp)); con.commit()
+    after = _job_rows(copy)
+    n_create = int((jp.actions["action"] == "create").sum())
+    assert len(after) == len(before) + n_create
+    ids = [r[1] for r in after]
+    assert len(ids) == len(set(ids))                                                  # no duplicate Job IDs
+    codes = dict(con.execute("SELECT guid, code FROM accounts").fetchall())
+    for r in plan.table.itertuples():                                                   # every account has exactly one job with its code
+        assert ids.count(codes[r.guid]) == 1 and codes[r.guid] == r.new_code
+    new = [r for r in after if r[0] in set(jp.actions.loc[jp.actions["action"] == "create", "job_guid"])]
+    assert all(r[3] == "" and r[4] == 1 and r[5] == 2 and r[6] == jp.owner[1] for r in new)       # reference, active, owner
+    grip = [r for r in after if r[2] == "GripTrac HD321"][0]
+    assert grip[0] == jobs[jobs["name"] == "GripTrac HD321"]["guid"].iloc[0] and grip[1] == t.loc["GripTrac HD321", "new_code"]
+    untouched = [r for r in before if r[1] in ("J1", "J2", "JA", "JB", "156qq")]
+    assert all(r in after for r in untouched)
+    b2 = Books(GnuCashDB(copy, ROOT / "ledger" / "sql"), settings)
+    assert len(b2.db.df_from_file("invoices_master.sql")) == len(books.db.df_from_file("invoices_master.sql"))   # invoices still join
+    # idempotent
+    con.executescript(cn.jobs_apply_sql(jp)); con.commit()
+    assert _job_rows(copy) == after
+    # the accounts are now in the new form: a fresh plan has nothing to renumber and every job is already right
+    p2 = cn.plan(b2.accounts(), b2.first_transaction_dates(b2.accounts().index.tolist()))
+    jobs2 = b2.db.df("SELECT guid, id, name, owner_type, owner_guid FROM jobs")
+    jp2 = cn.jobs_plan(p2, jobs2, cols, owners)
+    assert p2.empty and not jp2.problems and set(jp2.actions["action"]) == {"ok"} and len(jp2.actions) == len(plan.table)
+    # undo: renamed jobs get their old IDs back, created jobs go away
+    con.executescript(cn.jobs_undo_sql(jp)); con.commit(); con.close()
+    assert _job_rows(copy) == before
+
+
+def test_asset_jobs_safety():
+    import shutil
+    from ledger import code_normalizer as cn
+    accts = books.accounts()
+    plan = cn.plan(accts, books.first_transaction_dates(accts.index.tolist()))
+    jobs = books.db.df("SELECT guid, id, name, owner_type, owner_guid FROM jobs")
+    cols = books.db.df("PRAGMA table_info(jobs)")
+    owners = {2: set(books.db.df("SELECT guid FROM customers")["guid"]), 4: set(books.db.df("SELECT guid FROM vendors")["guid"])}
+    # asset jobs with two different owners: refuse to guess
+    mixed = jobs.copy()
+    mixed.loc[mixed["id"] == "157a", ["owner_type", "owner_guid"]] = [4, next(iter(owners[4]))]
+    jp = cn.jobs_plan(plan, mixed, cols, owners)
+    assert any("more than one owner" in p for p in jp.problems)
+    # ... unless you choose the owner
+    assert not cn.jobs_plan(plan, mixed, cols, owners, owner=(2, next(iter(owners[2])))).problems
+    # an owner that is not in the book is refused; so is having no jobs to copy from
+    assert any("does not exist" in p for p in cn.jobs_plan(plan, jobs, cols, owners, owner=(2, "nope")).problems)
+    assert any("No existing asset job" in p for p in cn.jobs_plan(plan, jobs[jobs["id"].isin(["J1", "J2"])], cols, owners).problems)
+    # a job already using one of the new IDs blocks the run
+    blocker = pd.concat([jobs, pd.DataFrame([{"guid": "zz", "id": plan.table["new_code"].iloc[3], "name": "Someone else", "owner_type": 2, "owner_guid": "x"}])])
+    assert any("already exists" in p for p in cn.jobs_plan(plan, blocker, cols, owners).problems)
+    # --no-new-jobs: rename only
+    only = cn.jobs_plan(plan, jobs, cols, owners, create=False)
+    assert set(only.actions["action"]) == {"rename"} and "no job" in set(only.review["kind"])
+    # hostile account names: in a comment they stay in the comment; in a value they are stored as plain text, nothing runs
+    evil = "x'); DELETE FROM jobs;\n--"
+    jp = cn.jobs_plan(plan, jobs, cols, owners)
+    ren, cre = jp.actions.index[jp.actions["action"] == "rename"][0], jp.actions.index[jp.actions["action"] == "create"][0]
+    jp.actions.loc[[ren, cre], "name"] = evil
+    copy0 = tmp / "jobs_evil.gnucash"
+    shutil.copy(DB, copy0)
+    con = sqlite3.connect(copy0); n0 = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    con.executescript(cn.jobs_apply_sql(jp)); con.commit()
+    assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == n0 + int((jp.actions["action"] == "create").sum())
+    assert con.execute("SELECT name FROM jobs WHERE guid = ?", (jp.actions.loc[cre, "job_guid"],)).fetchone()[0] == evil
+    assert con.execute("SELECT id FROM jobs WHERE guid = ?", (jp.actions.loc[ren, "job_guid"],)).fetchone()[0] == jp.actions.loc[ren, "new_id"]
+    con.executescript(cn.jobs_undo_sql(jp)); con.commit()                                     # the comment with the hostile name did not run either
+    assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == n0
+    con.close()
+    copy = tmp / "jobs_noowner.gnucash"
+    shutil.copy(DB, copy)
+    con = sqlite3.connect(copy)
+    con.execute("DELETE FROM customers"); con.commit()
+    n = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    con.executescript(cn.jobs_apply_sql(cn.jobs_plan(plan, jobs, cols, owners))); con.commit()
+    assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == n          # nothing created for an owner that is gone
+    con.close()
+    # an invoice written to a job the tool created keeps that job on undo
+    copy2 = tmp / "jobs_invoiced.gnucash"
+    shutil.copy(DB, copy2)
+    jp = cn.jobs_plan(plan, jobs, cols, owners)
+    con = sqlite3.connect(copy2); con.executescript(cn.jobs_apply_sql(jp))
+    made = jp.actions.loc[jp.actions["action"] == "create", "job_guid"].iloc[0]
+    con.execute("INSERT INTO invoices(guid, id, owner_guid, billto_guid) VALUES ('invx', 'R1', ?, ?)", (made, made))
+    con.executescript(cn.jobs_undo_sql(jp)); con.commit()
+    assert con.execute("SELECT COUNT(*) FROM jobs WHERE guid = ?", (made,)).fetchone()[0] == 1
+    con.close()
+
+
+def test_normalize_tool_writes_job_files():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("normalize_codes", ROOT / "tools" / "normalize_codes.py")
+    tool = importlib.util.module_from_spec(spec); spec.loader.exec_module(tool)
+    out = tmp / "plan_out"
+    assert tool.main([str(DB), "--out", str(out)]) == 0
+    names = {p.name for p in out.iterdir()}
+    assert {"code_mapping.csv", "apply_codes.sql", "undo_codes.sql", "apply_jobs.sql", "undo_jobs.sql", "jobs_review.csv", "update_register.sql"} <= names
+    assert tool.main([str(DB), "--out", str(out)]) == 2                                   # will not overwrite
+    assert tool.main([str(DB), "--out", str(out), "--force", "--no-jobs"]) == 0
+    assert tool.main([str(DB), "--out", str(out), "--force", "--owner", "customer:NOPE"]) == 1
+    assert tool.main([str(DB), "--out", str(out), "--force", "--owner", "customer:C1"]) == 0
+    assert tool.main([str(DB), "--out", str(out), "--force", "--owner", "banana"]) == 2
+    assert tool.main([str(DB), "--out", str(out), "--force", "--no-new-jobs"]) == 0
+    assert "INSERT INTO jobs" not in (out / "apply_jobs.sql").read_text()
 
 
 def test_lease_blank_bonus_when_no_price():

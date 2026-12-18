@@ -24,7 +24,7 @@ from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Frame, PageBreak
                                 PageTemplate, Paragraph, Spacer, Table, TableStyle)
 
 from core.formatting import money, money_columns
-from core.sparkline import is_series, scale_row
+from core.sparkline import NEG, NEG_SOFT, POS, POS_SOFT, ZERO, is_series, layout, scale_row
 from reports.base import chart_frame, is_total_label, total_kind
 
 GREEN = colors.HexColor("#3F6B3A")
@@ -284,27 +284,26 @@ def _spec_drawing(spec, tables: dict, width: float, explicit_money=None) -> Draw
 
 
 # ------------------------------------------------------------------- tables
-SOFT_GREEN = colors.HexColor("#A9C3A2")
 SPARK_W, SPARK_H = 54, 14
 
 
 def _sparkline(values) -> Drawing:
-    """A tiny bar chart, one bar per year (oldest first); the last bar, the chosen year, is the dark one."""
+    """A tiny bar chart, one bar per year (oldest first). Green above the axis for positive years, red below it
+    for negative years; the last bar, the chosen year, is the dark one."""
     scaled = scale_row(values)
     n = len(scaled)
     d = Drawing(SPARK_W, SPARK_H)
-    mixed = min(scaled) < 0
-    base = SPARK_H / 2 if mixed else 1.0
-    room = SPARK_H / 2 - 1 if mixed else SPARK_H - 2
+    base, room = layout(scaled, SPARK_H)
     slot = SPARK_W / n
     bar = max(min(slot * 0.7, 9), 1.5)
-    for i, v in enumerate(scaled):
-        h = abs(v) * room
-        x = i * slot + (slot - bar) / 2
-        y = base if v >= 0 else base - h
-        d.add(Rect(x, y, bar, max(h, 0.4), fillColor=GREEN if i == n - 1 else SOFT_GREEN, strokeColor=None))
-    if mixed:
+    if min(scaled) < 0 < max(scaled):
         d.add(Line(0, base, SPARK_W, base, strokeColor=MUTED, strokeWidth=0.3))
+    for i, v in enumerate(scaled):
+        h = max(abs(v) * room, 0.4)
+        last = i == n - 1
+        color = ZERO if v == 0 else (POS if last else POS_SOFT) if v > 0 else (NEG if last else NEG_SOFT)
+        d.add(Rect(i * slot + (slot - bar) / 2, base if v >= 0 else base - h, bar, h,
+                   fillColor=colors.HexColor(color), strokeColor=None))
     return d
 
 
