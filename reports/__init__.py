@@ -15,9 +15,9 @@ from __future__ import annotations
 import importlib
 import pkgutil
 
-from .base import Attachment, ChartSpec, LineChart, Param, Report, ReportResult
+from .base import Attachment, ChartSpec, DrillView, Drilldown, LineChart, Param, Report, ReportResult
 
-__all__ = ["Attachment", "LineChart", "ChartSpec", "Param", "Report", "ReportResult", "register", "load_all", "all_reports"]
+__all__ = ["Attachment", "DrillView", "Drilldown", "LineChart", "ChartSpec", "Param", "Report", "ReportResult", "register", "load_all", "all_reports"]
 
 _REGISTRY: dict[str, Report] = {}
 

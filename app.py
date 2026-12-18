@@ -24,7 +24,10 @@ public_pages = [
 dashboard_page = None
 if auth.current_user():
     dashboard_page = st.Page("views/dashboard.py", title="Reports", icon=":material/monitoring:", url_path="reports")
-    pages = {"": public_pages, APP_NAME: [dashboard_page]}
+    private = [dashboard_page]
+    if auth.current_user().get("role") == "owner":
+        private.append(st.Page("views/depreciation.py", title="Depreciation", icon=":material/calculate:", url_path="depreciation"))
+    pages = {"": public_pages, APP_NAME: private}
 else:
     pages = {"": public_pages, APP_NAME: [st.Page("views/login.py", title="Sign in", icon=":material/lock:", url_path="sign-in")]}
 

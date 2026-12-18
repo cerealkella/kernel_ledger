@@ -81,6 +81,50 @@ ReportResult(
 
 `ChartSpec` draws from one of the report's own tables (rows labelled "Total" are skipped; `where=("Type", "EXPENSE")` filters). `LineChart` takes a long-form table with one row per point.
 
+## Trend bars and click-through (Summary by account, Summary by finpack category)
+
+Both reports have a **Trend** column: one small bar per year (oldest first, the chosen year last), like the
+great_tables bars in the old reports. Choose how many years with *Years in trend* (default 4). Bars are scaled to
+each row's own largest year, so they show the shape of the trend, not the size; exact figures are in the
+**Amounts by year** tab. In PDFs the bars are drawn in the table and the chosen year is the dark bar.
+
+On screen, **click a row** to open a panel under the table with a bar chart of that row's amount by year and
+every transaction behind it for the chosen year (with a CSV download). The detail adds up to the row's amount.
+CSV downloads of the summary leave out the Trend column.
+
+## Grain invoices
+
+*Grain > Grain invoices* lists the contracts invoiced to the elevator on your grain accounts (the 133/134 prefixes
+in your settings): contract date, delivery start and end, contract ID, crop, elevator, bushels, price, amount,
+deductions (the non-grain lines on the same invoice), amount received (payments and lot links applied to the
+invoice) and balance due. A contract is Fulfilled when those net to within $0.02. Contracts with no delivery end
+date are kept. Totals per crop, open contracts and balance due are at the top.
+
+## Depreciation
+
+GnuCash has no good place for a depreciation schedule, so Kernel Ledger keeps assets in **its own small SQLite
+file** (`[depreciation] db_path` in your secrets; created on first use with owner-only permissions, never inside your
+books, kept out of git). The dashboard still never writes to GnuCash. Only the owner sees the **Depreciation** page.
+
+* **Add or edit** assets with a live preview of the schedule before you save. Each asset has cost, date placed in
+  service, business-use %, method, class or life, convention, Section 179, bonus %, salvage, an optional link to
+  a GnuCash account (156x/157x by default), a category, and sale details.
+* **Methods:** MACRS 200% and 150% (3/5/7/10/15/20-year; half-year or mid-quarter), straight line (book, with
+  salvage), buildings (27.5 or 39 years, mid-month), and fully expensed (Section 179). The MACRS rates are
+  computed the way the IRS tables are built and are tested against them (the 7-year table can differ by a cent
+  in a year because the IRS rounds each year). Bonus is a percentage you enter per asset, because the rate depends on
+  the property and the law at the time.
+* **Import from GnuCash** creates one asset per unlinked 156x/157x account with its book balance as the cost; you
+  then set the real date and method.
+* **Depreciation schedule** report (owner): each asset's deduction, accumulated depreciation and remaining basis for
+  the year, totals by category, a forecast with a graph, gains and losses on sales, and **Register vs books**, which
+  compares each linked account's balance in GnuCash with the register's cost. It also applies the 40% fourth-quarter test and
+  flags assets that should (or need not) use mid-quarter.
+* **Executive summary** gains Depreciation and Net income lines once the register exists.
+* Every add, change and delete is written to a change log in the register and to the audit log.
+* Back the file up with your other data. Disposals follow the convention for the year of sale. This is a working
+  schedule, not tax advice: check it against your return and with your preparer.
+
 ## Cash transactions with subtotals
 
 **Cash-basis reports > Farm cash transactions with subtotals** lists the same transactions as *Farm cash transactions* (which is unchanged), grouped Category > Account, with a subtotal under every account and a total under every category: assets, liabilities, income, expenses, and non-farm expenses (plus equity or other if any appear). A short table of the category totals and a bar chart come first. Money in is positive, money out is negative.

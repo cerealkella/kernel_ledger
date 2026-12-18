@@ -60,6 +60,23 @@ class Attachment:
 
 
 @dataclass
+class DrillView:
+    """What to show when the person clicks a row: a bar chart by year and any detail tables."""
+    title: str
+    trend: pd.DataFrame | None = None          # columns: year, amount
+    trend_title: str = ""
+    tables: dict[str, pd.DataFrame] = field(default_factory=dict)
+
+
+@dataclass
+class Drilldown:
+    """Makes rows of one table clickable. `view(row)` gets the clicked row as a dict and returns a DrillView."""
+    table: str
+    view: Callable[[dict], "DrillView | None"]
+    hint: str = "Click a row to see its trend and transactions."
+
+
+@dataclass
 class ReportResult:
     tables: dict[str, pd.DataFrame]
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -75,6 +92,7 @@ class ReportResult:
     # the automatic one, e.g. a statement that leaves out internal columns.
     pdf_sections: list | None = None
     pdf_title: str | None = None
+    drilldown: Drilldown | None = None
 
     def chart_specs(self) -> list[ChartSpec]:
         return ([self.chart] if self.chart else []) + list(self.charts)

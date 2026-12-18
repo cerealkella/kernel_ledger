@@ -560,6 +560,101 @@ class Books:
         return df.rename(columns={"account_type": "Type", "finpack_account": "Account",
                                   "amt": "Amount", "quantity": "Quantity"})[["Type", "Account", "Quantity", "Amount"]]
 
+    def account_balances(self, guids, year: int) -> pd.Series:
+        """Book balance (sum of splits through the end of `year`) for each account GUID, read-only."""
+        guids = [g for g in dict.fromkeys(guids) if g]
+        if not guids:
+            return pd.Series(dtype=float)
+        frag, params = in_clause(guids, "g")
+        df = self.db.df(
+            "SELECT s.account_guid AS guid, SUM(CAST(s.value_num AS DOUBLE PRECISION) / s.value_denom) AS balance "
+            "FROM splits s JOIN transactions t ON t.guid = s.tx_guid "
+            f"WHERE s.account_guid IN {frag} AND substr(t.post_date, 1, 4) <= :year GROUP BY s.account_guid",
+            {**params, "year": f"{int(year):04d}"})
+        return df.set_index("guid")["balance"].reindex(guids).fillna(0.0)
+
+    def depreciable_accounts(self) -> pd.DataFrame:
+        """Accounts the editor offers for linking an asset (codes starting with the configured prefixes)."""
+        acc = self.accounts()
+        acc = acc[~acc["is_template"] & (acc["placeholder"].astype(str) != "1")] if "placeholder" in acc else acc[~acc["is_template"]]
+        mask = acc["code"].fillna("").astype(str).str.startswith(tuple(self.s.depreciation_prefixes))
+        out = acc[mask].reset_index()[["guid", "code", "name"]]
+        return out.sort_values("code").reset_index(drop=True)
+
+    # ---- year-over-year trend per row, and the transactions behind a row
+    SUMMARY_KEYS = {"account": ["Code", "Account"], "finpack": ["Type", "Account"]}
+
+    def summary_trend(self, kind: str, year: int, years_back: int) -> pd.DataFrame:
+        """Summary rows with one Amount column per year (oldest first), covering the last `years_back` years."""
+        func = self.summary_by_account if kind == "account" else self.summary_by_finpack_account
+        keys = self.SUMMARY_KEYS[kind]
+        years_back = max(1, int(years_back))
+        wide = self.trend(func, year, years_back, keys, "Amount")
+        wide.columns = [int(c) for c in wide.columns]
+        for y in range(year - years_back + 1, year + 1):
+            if y not in wide.columns:
+                wide[y] = 0.0
+        return wide[sorted(wide.columns)].reset_index()
+
+    def _detail(self, pick, year: int, years_back: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(amount per year, transactions) for the rows of farm_cash_transactions that `pick` selects."""
+        yearly, parts = [], []
+        for y in range(year - max(1, int(years_back)) + 1, year + 1):
+            tx = self.farm_cash_transactions(y)
+            tx = tx[pick(tx)]
+            yearly.append({"year": y, "amount": float(tx["amt"].sum())})
+            if y == year:
+                parts.append(tx)
+        tx = parts[0] if parts else pd.DataFrame()
+        detail = pd.DataFrame({
+            "Date": tx["post_date"].dt.normalize() if len(tx) else pd.Series(dtype="datetime64[ns]"),
+            "Account": tx.get("account_name", pd.Series(dtype=str)),
+            "Description": tx.get("description", pd.Series(dtype=str)),
+            "Memo": tx.get("memo", pd.Series(dtype=str)),
+            "Quantity": tx.get("quantity", pd.Series(dtype=float)),
+            "Amount": tx.get("amt", pd.Series(dtype=float)),
+        }).sort_values("Date").reset_index(drop=True)
+        return pd.DataFrame(yearly), detail
+
+    def account_detail(self, code: str, name: str, year: int, years_back: int):
+        return self._detail(lambda tx: (tx["account_code"].astype(str) == str(code)) & (tx["account_name"] == name),
+                            year, years_back)
+
+    def finpack_detail(self, type_: str, category: str, year: int, years_back: int):
+        return self._detail(lambda tx: (tx["account_type"] == type_) & (tx["finpack_account"] == category),
+                            year, years_back)
+
+    # ---- grain contracts (invoices to the elevator on the grain-inventory accounts)
+    def grain_contracts(self, year: int) -> pd.DataFrame:
+        cols = ["Contract Date", "Delivery Start", "Delivery End", "Contract ID", "Crop", "Post Acct", "Elevator",
+                "Bushels", "Price", "Amount", "Deductions", "Received", "Balance Due", "Fulfilled"]
+        inv = self.invoices(year)
+        inv = inv[inv["inv_type"] == "INVOICE"]
+        prefixes = tuple(r["prefix"] for r in self.s.inventory_reclass)
+        grain_mask = inv["account_code"].astype(str).str.startswith(prefixes)
+        if inv.empty or not grain_mask.any():
+            return pd.DataFrame(columns=cols)
+        grain = inv[grain_mask].join(self.accounts()[["crop"]], on="account_guid")
+        other = inv[~grain_mask & inv["inv_guid"].isin(grain["inv_guid"])]
+        g = grain.groupby("inv_guid").agg(
+            contract=("date_opened", "min"), start=("entry_date", "min"), end=("due_date", "max"),
+            cid=("inv_id", "first"), crop=("crop", "first"), post=("account_name", "first"),
+            elevator=("org_name", "first"), bushels=("quantity", "sum"), amount=("amt", "sum"),
+            lot=("post_lot", "first"))
+        g["deductions"] = other.groupby("inv_guid")["amt"].sum().reindex(g.index).fillna(0.0)
+        paid = self.db.df_from_file("payments.sql")
+        received = (-paid.groupby("invoice_id")["payment_amt"].sum()) if len(paid) else pd.Series(dtype=float)
+        g["received"] = g["cid"].map(received).fillna(0.0)
+        g["balance"] = (g["amount"] + g["deductions"] - g["received"]).round(2)
+        out = pd.DataFrame({
+            "Contract Date": g["contract"].dt.normalize(), "Delivery Start": g["start"].dt.normalize(),
+            "Delivery End": g["end"].dt.normalize(), "Contract ID": g["cid"], "Crop": g["crop"].fillna(""),
+            "Post Acct": g["post"], "Elevator": g["elevator"], "Bushels": g["bushels"].round(2),
+            "Price": (g["amount"] / g["bushels"].replace(0, np.nan)).round(4), "Amount": g["amount"].round(2),
+            "Deductions": g["deductions"].round(2), "Received": g["received"].round(2),
+            "Balance Due": g["balance"], "Fulfilled": np.where(g["balance"].abs() <= 0.02, "Yes", "No")})
+        return out.sort_values(["Contract Date", "Contract ID"]).reset_index(drop=True)
+
     def executive_summary(self, year=0) -> pd.DataFrame:
         df = (self.farm_cash_transactions(year).groupby("account_type")[["amt"]].sum())
         for needed in ("INCOME", "EXPENSE"):

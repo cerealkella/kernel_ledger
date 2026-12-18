@@ -8,6 +8,7 @@ import streamlit as st
 
 from core.gnucash_db import GnuCashDB
 from ledger.books import Books
+from ledger.depreciation import DepreciationStore
 from ledger.settings import Settings
 
 SQL_DIR = Path(__file__).resolve().parent / "sql"
@@ -42,3 +43,14 @@ def business() -> Books:
 def personal() -> Books | None:
     path = get_settings().personal_path
     return _books(str(path)) if path else None
+
+
+@st.cache_resource
+def _store(path: str) -> DepreciationStore:
+    return DepreciationStore(path)
+
+
+def depreciation() -> DepreciationStore | None:
+    """The depreciation register, or None if [depreciation] db_path is not set."""
+    path = get_settings().depreciation_path
+    return _store(str(path)) if path else None

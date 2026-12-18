@@ -203,6 +203,30 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
     bill(jlo_c, "F4", [("Project", 60, 190, code("424c"))])
     harvest("F4", code("301c"), 12000, 4.50)       # 200 bu/acre
 
+    # ---- grain contracts (invoices to the elevator on the "Delivered" grain account) ----
+    def contract(cid, day, qty, price, deduction=0.0, end=None, paid=0.0):
+        total = int(round((qty * price + deduction) * 100))
+        post_tx = tx(day, f"Contract {cid}", [(ar[0], total), (income[0], -total)])
+        lot = g()
+        guid = g()
+        con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (guid, cid, f"{day} 08:00:00", f"{day} 10:59:00", None, job_c, None, post_tx, lot, job_c))
+        con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (g(), f"{day} 10:59:00", "Corn delivered", "Bushels", int(qty * 100), 100, code("133dc"), int(price * 10000), 10000, 0, 1, guid, "", "", 0, 0, None))
+        if deduction:
+            con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (g(), f"{day} 10:59:00", "Checkoff", "", 1, 1, income[1], int(deduction * 100), 100, 0, 1, guid, "", "", 0, 0, None))
+        if end:
+            con.execute("INSERT INTO slots(obj_guid,name,slot_type,timespec_val) VALUES (?,?,?,?)", (post_tx, "trans-date-due", 10, f"{end} 10:59:00"))
+        con.execute("UPDATE splits SET lot_guid=? WHERE tx_guid=? AND account_guid=?", (lot, post_tx, ar[0]))
+        if paid:
+            pay = tx(date.fromisoformat(end) if end else day, f"Pmt {cid}", [(bank[0], int(paid * 100)), (ar[0], -int(paid * 100))], "Payment")
+            con.execute("UPDATE splits SET lot_guid=? WHERE tx_guid=? AND account_guid=?", (lot, pay, ar[0]))
+
+    contract("C1001", date(2025, 11, 3), 1000, 4.5, deduction=-50.0, end="2025-11-20", paid=4450.0)   # settled
+    contract("C1002", date(2025, 12, 1), 500, 4.6)                                                       # open, no delivery end
+    contract("C0999", date(2024, 11, 5), 200, 4.0, end="2024-11-15", paid=800.0)
+
     emp_acct = acc[acc.code.fillna("").str.startswith("54")].guid.tolist()
     labor = acc[acc.code == "510"].guid.tolist()
     con.execute("INSERT INTO employees VALUES (?,?,?,?,?)", (g(), "E1", "Pat Example", "5 Oak", None))

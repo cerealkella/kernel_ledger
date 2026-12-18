@@ -11,10 +11,11 @@ import pandas as pd
 from core import pdf_export
 from core.formatting import money
 from core.site import site
+from ledger import depreciation as dep
 from ledger import runtime
 from ledger.books import Books
 from ledger.checks import run_checks
-from reports import Attachment, ChartSpec, LineChart, Param, ReportResult, register
+from reports import Attachment, ChartSpec, DrillView, Drilldown, LineChart, Param, ReportResult, register
 
 if runtime.configured():          # otherwise this module registers nothing
     OWNER = ("owner",)
@@ -44,15 +45,27 @@ if runtime.configured():          # otherwise this module registers nothing
         monthly = books.monthly_income_expense(year).melt(
             id_vars="month", value_vars=["Income", "Expenses", "Net operating income"],
             var_name="series", value_name="value")
+        metrics = {"Income": money(amt.get("INCOME", 0)), "Expenses": money(amt.get("EXPENSE", 0)),
+                   "Operating income (OIBDA)": money(amt.get("OIBDA", 0))}
+        notes = "Depreciation is not included: no depreciation register is configured ([depreciation] db_path)."
+        store = runtime.depreciation()
+        if store is not None:
+            depreciation = dep.total_for_year(store.assets(), year)
+            net = float(amt.get("OIBDA", 0)) - depreciation
+            df = pd.concat([df, pd.DataFrame({"Account": ["DEPRECIATION", "NET INCOME"], "Amount": [-depreciation, net]})],
+                           ignore_index=True)
+            metrics["Depreciation"] = money(-depreciation)
+            metrics["Net income"] = money(net)
+            notes = ("Depreciation comes from your depreciation register (tax deductions, including Section 179 and bonus). "
+                     "Net income is operating income less depreciation.")
         return ReportResult(
             tables={"Executive summary": df},
-            metrics={"Income": money(amt.get("INCOME", 0)), "Expenses": money(amt.get("EXPENSE", 0)),
-                     "Operating income (OIBDA)": money(amt.get("OIBDA", 0))},
+            metrics=metrics,
             chart=ChartSpec("Executive summary", x="Account", y=["Amount"], kind="bar",
                             title="Income, expenses and operating income"),
             line_charts=[LineChart(f"Month by month, {year} (expenses shown as a positive amount)", monthly,
                                    x="month", y="value", series="series", x_kind="category")],
-            notes="Depreciation is not included in this version of the dashboard.",
+            notes=notes,
         )
 
     @register("Balance sheet", category="Financial statements",
@@ -81,25 +94,65 @@ if runtime.configured():          # otherwise this module registers nothing
                                             title="Discounted value by category"))
 
     # ----------------------------------------------------------- cash-basis detail
+    YEARS_BACK = Param("years_back", "Years in trend", "number", default=4,
+                       help="How many years (ending with the chosen year) the trend bars and detail cover.")
+
+    def _summary_with_trend(kind: str, name: str, year, years_back):
+        """The summary table with a bar-per-year Trend column, an 'Amounts by year' table and click-through detail."""
+        books = runtime.business()
+        years_back = max(1, min(int(years_back), 10))
+        base = books.summary_by_account(year) if kind == "account" else books.summary_by_finpack_account(year)
+        wide = books.summary_trend(kind, year, years_back)
+        keys = books.SUMMARY_KEYS[kind]
+        year_cols = [c for c in wide.columns if c not in keys]
+        merged = base.merge(wide, on=keys, how="left")
+        for c in year_cols:
+            merged[c] = merged[c].fillna(0.0)
+        table = base.copy()
+        table["Trend"] = [list(map(float, r)) for r in merged[year_cols].to_numpy()]
+        by_year = merged[keys + year_cols].copy()
+        by_year.columns = [str(c) for c in by_year.columns]
+
+        def view(row: dict):
+            if kind == "account":
+                yearly, detail = books.account_detail(row["Code"], row["Account"], year, years_back)
+                title = f"{row['Code']} {row['Account']}"
+            else:
+                yearly, detail = books.finpack_detail(row["Type"], row["Account"], year, years_back)
+                title = f"{row['Account']} ({row['Type'].title()})"
+            return DrillView(title=title, trend=yearly, trend_title=f"{title}, by year",
+                             tables={f"Transactions in {year}": detail})
+
+        return table, by_year, ReportResult(
+            tables={}, drilldown=Drilldown(name, view),
+            notes=f"Each Trend bar is one year ({year - years_back + 1} to {year}); the last bar is {year}. Bars are scaled to "
+                  "that row's own largest year, so compare the shape, not the size. Exact figures are in Amounts by year.")
+
     @register("Summary by account", category="Cash-basis reports",
-              description="Cash-basis totals for every account code, with quantities from invoices.", params=[YEAR])
-    def summary_by_account(year):
-        df = runtime.business().summary_by_account(year)
-        return ReportResult(tables={"Summary by account": df},
-                            chart=ChartSpec("Summary by account", x="Account", y=["Amount"], absolute=True, top_n=12,
-                                            title="Twelve largest accounts (income and expenses, sizes only)"))
+              description="Cash-basis totals for every account code, with year-over-year bars. Click a row for its trend and transactions.",
+              params=[YEAR, YEARS_BACK])
+    def summary_by_account(year, years_back=4):
+        name = "Summary by account"
+        table, by_year, result = _summary_with_trend("account", name, year, years_back)
+        result.tables = {name: table, "Amounts by year": by_year}
+        result.money_columns = ("Amount",) + tuple(c for c in by_year.columns if c not in ("Code", "Account"))
+        result.chart = ChartSpec(name, x="Account", y=["Amount"], absolute=True, top_n=12,
+                                 title="Twelve largest accounts (income and expenses, sizes only)")
+        return result
 
     @register("Summary by finpack category", category="Cash-basis reports",
-              description="Cash-basis totals grouped by account type and finpack category.", params=[YEAR])
-    def summary_by_finpack(year):
-        df = runtime.business().summary_by_finpack_account(year)
+              description="Cash-basis totals grouped by account type and finpack category, with year-over-year bars. Click a row for its trend and transactions.",
+              params=[YEAR, YEARS_BACK])
+    def summary_by_finpack(year, years_back=4):
         name = "Summary by finpack category"
-        return ReportResult(
-            tables={name: df},
-            charts=[ChartSpec(name, x="Account", y=["Amount"], where=("Type", "INCOME"), top_n=10,
-                              title="Income by category"),
-                    ChartSpec(name, x="Account", y=["Amount"], where=("Type", "EXPENSE"), top_n=10, absolute=True,
-                              title="Largest expense categories (spend)")])
+        table, by_year, result = _summary_with_trend("finpack", name, year, years_back)
+        result.tables = {name: table, "Amounts by year": by_year}
+        result.money_columns = ("Amount",) + tuple(c for c in by_year.columns if c not in ("Type", "Account"))
+        result.charts = [ChartSpec(name, x="Account", y=["Amount"], where=("Type", "INCOME"), top_n=10,
+                                   title="Income by category"),
+                         ChartSpec(name, x="Account", y=["Amount"], where=("Type", "EXPENSE"), top_n=10, absolute=True,
+                                   title="Largest expense categories (spend)")]
+        return result
 
     def _trend_chart(trend: pd.DataFrame, rows, title: str, labels=None, absolute=False) -> LineChart | None:
         """Wide trend table (rows x years) -> long-form line chart with one line per row."""
@@ -378,6 +431,100 @@ if runtime.configured():          # otherwise this module registers nothing
             return runtime.personal().personal_vendors_1099(year)
 
     # ---------------------------------------------------------------- data health
+    @register("Grain invoices", category="Grain",
+              description="Grain contracts invoiced to the elevator: bushels, price, deductions, what has been received and what is still due.",
+              params=[YEAR])
+    def grain_invoices(year):
+        df = runtime.business().grain_contracts(year)
+        metrics = {}
+        for crop, part in df.groupby("Crop"):
+            bu = part["Bushels"].sum()
+            if crop and bu:
+                metrics[f"{crop} bushels"] = f"{bu:,.2f} bu at {money(part['Amount'].sum() / bu)}"
+        metrics["Open contracts"] = str(int((df["Fulfilled"] == "No").sum()))
+        metrics["Balance due"] = money(df["Balance Due"].sum())
+        lines = []
+        priced = df.dropna(subset=["Delivery Start"])
+        if len(priced):
+            lines = [LineChart("Contract price by delivery start", priced.rename(
+                columns={"Delivery Start": "date", "Price": "value"}).assign(series=priced["Crop"].replace("", "Grain"))
+                [["date", "value", "series"]], y_is_money=True)]
+        return ReportResult(
+            tables={"Grain invoices": df}, metrics=metrics, line_charts=lines,
+            money_columns=("Price", "Amount", "Deductions", "Received", "Balance Due"),
+            notes="Deductions are the non-grain lines on the same invoice (basis, hedging, checkoff and similar). A contract is "
+                  "Fulfilled when the invoice, its deductions and the payments applied to it net to within $0.02. "
+                  "Contracts with no delivery end date are kept.")
+
+    # ------------------------------------------------------------- depreciation
+    @register("Depreciation schedule", category="Depreciation", roles=OWNER,
+              description="Each asset's deduction for the year, accumulated depreciation and remaining basis, with a forecast, "
+                          "sales and a check of the register against your books.",
+              params=[YEAR, Param("years_ahead", "Years to forecast", "number", default=5)])
+    def depreciation_schedule(year, years_ahead=5):
+        store = runtime.depreciation()
+        if store is None:
+            return ReportResult(tables={"Depreciation": pd.DataFrame({"Message": ["No depreciation register is configured."]})},
+                                notes="Add [depreciation] db_path to your secrets, then add assets on the Depreciation page.")
+        assets = store.assets()
+        table = dep.register_for_year(assets, year)
+        if not table.empty:
+            total = {c: table[c].sum() for c in ("Business cost", "Prior depreciation", "Section 179", "Bonus", "Regular",
+                                                 "This year", "Accumulated", "Remaining basis")}
+            table = pd.concat([table, pd.DataFrame([{"Asset": "Total", **total}])], ignore_index=True)
+        by_class = dep.register_for_year(assets, year)
+        by_class = (by_class.groupby("Category", as_index=False)[["Business cost", "Section 179", "Bonus", "Regular", "This year", "Remaining basis"]]
+                    .sum() if not by_class.empty else by_class)
+        ahead = dep.forecast(assets, year, max(1, min(int(years_ahead), 15)))
+        wide = (ahead.pivot_table(index="Category", columns="Year", values="Amount", aggfunc="sum", fill_value=0.0)
+                .reset_index() if not ahead.empty else pd.DataFrame())
+        tables = {"Schedule": table, "By category": by_class}
+        if not wide.empty:
+            tables["Forecast"] = wide
+        sold = dep.dispositions(assets, year)
+        if not sold.empty:
+            tables["Sold or retired"] = sold
+
+        # register against the books: cost of the assets linked to each account vs that account's balance
+        linked = [a for a in assets if a.account_guid and a.date_in_service.year <= year and not (a.disposed_date and a.disposed_date.year <= year)]
+        notes = ["Section 179 and bonus are taken in the year placed in service. Depreciation in the year of a sale follows the "
+                 "convention (half-year, mid-quarter or mid-month). This is a working schedule, not tax advice."]
+        if linked:
+            books = runtime.business()
+            cost = pd.Series({a.account_guid: 0.0 for a in linked})
+            for a in linked:
+                cost[a.account_guid] += a.cost
+            bal = books.account_balances(list(cost.index), year)
+            names = books.accounts()["name"]
+            check = pd.DataFrame({"Account": [f"{books.accounts().loc[g, 'code']} {names.get(g, '')}" for g in cost.index],
+                                  "Register cost": cost.values, "Books balance": bal.values})
+            check["Difference"] = (check["Register cost"] - check["Books balance"]).round(2)
+            bad = check[check["Difference"].abs() > 0.01]
+            tables["Register vs books"] = check
+            if len(bad):
+                notes.append(f"{len(bad)} linked account(s) have a balance in GnuCash that differs from the register's cost. "
+                             "See Register vs books.")
+        problems = dep.convention_problems(assets)
+        problems = problems[problems["Year"] == year]
+        if not problems.empty:
+            tables["Convention check"] = problems
+            notes.append("Convention check: the 40% fourth-quarter rule needs a look.")
+        n = len(dep.register_for_year(assets, year))
+        charts = [ChartSpec("By category", x="Category", y=["This year"], title=f"Depreciation by category, {year}")] if not by_class.empty else []
+        lines = []
+        if not ahead.empty:
+            tot = ahead.groupby("Year", as_index=False)["Amount"].sum().rename(columns={"Amount": "value"})
+            tot["series"] = "Total deduction"
+            lines = [LineChart(f"Depreciation, {year} onward", tot, x="Year", y="value", series="series", x_kind="category")]
+        return ReportResult(
+            tables=tables, charts=charts, line_charts=lines,
+            metrics={"Depreciation this year": money(dep.total_for_year(assets, year)), "Assets": str(n),
+                     "Remaining basis": money(float(dep.register_for_year(assets, year)["Remaining basis"].sum()))},
+            notes=" ".join(notes),
+            money_columns=("Business cost", "Prior depreciation", "Section 179", "Bonus", "Regular", "This year", "Accumulated",
+                           "Remaining basis", "Sale price", "Gain or loss", "Depreciation taken", "Adjusted basis", "Amount",
+                           "Register cost", "Books balance", "Difference") + tuple(wide.columns[1:] if not wide.empty else ()))
+
     @register("Books sanity check", category="Data checks", params=[YEAR],
               description="Confirms that cash-basis activity reconciles to the cash balances in the book.")
     def sanity_check(year):

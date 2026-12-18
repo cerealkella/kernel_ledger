@@ -32,6 +32,10 @@ class Settings:
     nonfarm_prefix: str = "9"                                     # "NF EXPENSE"
     grain_deduction_names: tuple[str, ...] = ("Basis", "Hedging", "Checkoff", "Marketing", "Storage")
 
+    # Depreciation register (its own small SQLite file; never inside the books)
+    depreciation_path: Path | None = None
+    depreciation_prefixes: tuple[str, ...] = ("156", "157")    # account codes the editor offers when linking assets
+
     # Flexible-lease calculator
     lease_rent_codes: tuple[str, ...] = ("424b", "424c")      # cash-rent expense accounts
     lease_base_action: str = "Project"                         # bill-entry type that marks BASE rent
@@ -43,6 +47,7 @@ class Settings:
         books = cfg["books"]
         farm = cfg.get("farm", {})
         lease = cfg.get("lease", {})
+        dep = cfg.get("depreciation", {})
         defaults = cls.__dataclass_fields__
         return cls(
             business_path=Path(books["business_path"]).expanduser(),
@@ -56,6 +61,8 @@ class Settings:
             prepaid_prefixes=tuple(farm.get("prepaid_prefixes", defaults["prepaid_prefixes"].default)),
             nonfarm_prefix=str(farm.get("nonfarm_prefix", "9")),
             grain_deduction_names=tuple(farm.get("grain_deduction_names", defaults["grain_deduction_names"].default)),
+            depreciation_path=Path(dep["db_path"]).expanduser() if dep.get("db_path") else None,
+            depreciation_prefixes=tuple(dep.get("account_prefixes", defaults["depreciation_prefixes"].default)),
             lease_rent_codes=tuple(lease.get("rent_codes", defaults["lease_rent_codes"].default)),
             lease_base_action=str(lease.get("base_rent_entry_type", "Project")),
             lease_terms_section=str(lease.get("terms_section", "Vendor_Details")),

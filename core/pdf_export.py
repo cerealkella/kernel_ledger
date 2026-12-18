@@ -17,13 +17,14 @@ from reportlab.lib.units import inch
 from reportlab.graphics.charts.barcharts import VerticalBarChart
 from reportlab.graphics.charts.legends import Legend
 from reportlab.graphics.charts.lineplots import LinePlot
-from reportlab.graphics.shapes import Drawing, String
+from reportlab.graphics.shapes import Drawing, Line, Rect, String
 from reportlab.graphics.widgets.markers import makeMarker
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Frame, PageBreak,
                                 PageTemplate, Paragraph, Spacer, Table, TableStyle)
 
 from core.formatting import money, money_columns
+from core.sparkline import is_series, scale_row
 from reports.base import chart_frame, is_total_label, total_kind
 
 GREEN = colors.HexColor("#3F6B3A")
@@ -283,10 +284,42 @@ def _spec_drawing(spec, tables: dict, width: float, explicit_money=None) -> Draw
 
 
 # ------------------------------------------------------------------- tables
+SOFT_GREEN = colors.HexColor("#A9C3A2")
+SPARK_W, SPARK_H = 54, 14
+
+
+def _sparkline(values) -> Drawing:
+    """A tiny bar chart, one bar per year (oldest first); the last bar, the chosen year, is the dark one."""
+    scaled = scale_row(values)
+    n = len(scaled)
+    d = Drawing(SPARK_W, SPARK_H)
+    mixed = min(scaled) < 0
+    base = SPARK_H / 2 if mixed else 1.0
+    room = SPARK_H / 2 - 1 if mixed else SPARK_H - 2
+    slot = SPARK_W / n
+    bar = max(min(slot * 0.7, 9), 1.5)
+    for i, v in enumerate(scaled):
+        h = abs(v) * room
+        x = i * slot + (slot - bar) / 2
+        y = base if v >= 0 else base - h
+        d.add(Rect(x, y, bar, max(h, 0.4), fillColor=GREEN if i == n - 1 else SOFT_GREEN, strokeColor=None))
+    if mixed:
+        d.add(Line(0, base, SPARK_W, base, strokeColor=MUTED, strokeWidth=0.3))
+    return d
+
+
+def _series_cols(df: pd.DataFrame) -> set:
+    return {c for c in df.columns if df[c].dtype == object and len(df) and df[c].map(is_series).all()}
+
+
 def _measure(df: pd.DataFrame, dollars) -> list[tuple[int, int, int]]:
     """Per column: (share weight, longest header word, longest value) in characters."""
     out = []
+    bars = _series_cols(df)
     for col in df.columns:
+        if col in bars:
+            out.append((10, max((len(w) for w in str(col).split()), default=1), 10))
+            continue
         fmt = money if col in dollars else format_value     # measure the text that will actually print
         values = [fmt(v) for v in df[col].head(200)]
         longest_value = max((len(v) for v in values), default=1)
@@ -343,6 +376,7 @@ def _build_table(df: pd.DataFrame, available: float, explicit_money=None) -> lis
     font_size, pad, widths = _fit_layout(df, available, dollars)
     st = _cell_styles(font_size)
     numeric = [_is_numeric(df[c]) for c in df.columns]
+    bars = _series_cols(df)
 
     header = [Paragraph(escape(str(c)), st["head_r" if n else "head"]) for c, n in zip(df.columns, numeric)]
     rows = [header]
@@ -356,6 +390,9 @@ def _build_table(df: pd.DataFrame, available: float, explicit_money=None) -> lis
             subtotal_rows.append(i)
         cells = []
         for value, n, col in zip(rec, numeric, df.columns):
+            if col in bars:
+                cells.append(_sparkline(value) if is_series(value) else "")
+                continue
             key = ("cell_br" if n else "cell_b") if is_total else ("cell_r" if n else "cell")
             text = money(value) if col in dollars else format_value(value)
             cells.append(Paragraph(escape(text), st[key]))

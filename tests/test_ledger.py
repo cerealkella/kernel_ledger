@@ -758,6 +758,199 @@ def test_data_check_reports_render():
     assert set(allr["data_validation"].run(year=2025).metrics) == {"Fail", "Review", "Info", "Passed"}
 
 
+def test_grain_contracts():
+    df = books.grain_contracts(2025).set_index("Contract ID")
+    assert list(df.index) == ["C1001", "C1002"]                       # 2024 contract excluded
+    a, b = df.loc["C1001"], df.loc["C1002"]
+    assert a["Bushels"] == 1000 and a["Price"] == 4.5 and a["Amount"] == 4500 and a["Deductions"] == -50
+    assert a["Received"] == 4450 and a["Balance Due"] == 0 and a["Fulfilled"] == "Yes"
+    assert str(a["Delivery End"].date()) == "2025-11-20" and a["Crop"] == "Corn"
+    assert b["Balance Due"] == 2300 and b["Received"] == 0 and b["Fulfilled"] == "No" and pd.isna(b["Delivery End"])   # no end date kept
+    assert books.grain_contracts(2010).empty
+
+
+def test_summary_trend_matches_each_year():
+    wide = books.summary_trend("account", 2025, 3)
+    assert [c for c in wide.columns if c not in ("Code", "Account")] == [2023, 2024, 2025]
+    for y in (2024, 2025):
+        one = books.summary_by_account(y).set_index(["Code", "Account"])["Amount"]
+        got = wide.set_index(["Code", "Account"])[y]
+        assert abs(got.sum() - one.sum()) < 0.005
+        assert (got.reindex(one.index).sub(one).abs() < 0.005).all()
+    fin = books.summary_trend("finpack", 2025, 2)
+    assert abs(fin[2025].sum() - books.summary_by_finpack_account(2025)["Amount"].sum()) < 0.005
+
+
+def test_row_details_add_up_to_the_row():
+    summary = books.summary_by_account(2025)
+    row = summary.loc[summary["Amount"].abs().idxmax()]
+    yearly, detail = books.account_detail(row["Code"], row["Account"], 2025, 3)
+    assert list(yearly["year"]) == [2023, 2024, 2025]
+    assert abs(yearly.set_index("year").loc[2025, "amount"] - row["Amount"]) < 0.005
+    assert abs(detail["Amount"].sum() - row["Amount"]) < 0.005 and len(detail)
+    fin = books.summary_by_finpack_account(2025)
+    frow = fin.loc[fin["Amount"].abs().idxmax()]
+    fy, fd = books.finpack_detail(frow["Type"], frow["Account"], 2025, 2)
+    assert abs(fd["Amount"].sum() - frow["Amount"]) < 0.005 and abs(fy.set_index("year").loc[2025, "amount"] - frow["Amount"]) < 0.005
+
+
+def test_sparkline_scaling():
+    from core.sparkline import scale_row, series_columns
+    assert scale_row([1, 2, 4]) == [0.25, 0.5, 1.0]
+    assert scale_row([-1, -2]) == [0.5, 1.0]
+    assert scale_row([-2, 4]) == [-0.5, 1.0] and scale_row([0, 0]) == [0.0, 0.0]
+    df = pd.DataFrame({"a": [1, 2], "t": [[1.0, 2.0], [3.0, 4.0]]})
+    assert series_columns(df) == ["t"]
+
+
+def test_trend_and_grain_reports_render():
+    if not _stand_in():
+        return
+    import reports
+    from core import pdf_export
+    from core.pdf_export import Section
+    from datetime import datetime
+    reports.load_all()
+    allr = reports.all_reports(role="owner")
+    for rid in ("summary_by_account", "summary_by_finpack", "grain_invoices"):
+        res = allr[rid].run(year=2025, **({} if rid == "grain_invoices" else {"years_back": 3}))
+        sec = Section(rid, "", {}, datetime.now(), res.metrics, res.tables, res.notes, money_columns=res.money_columns,
+                      line_charts=res.line_charts, chart_specs=res.chart_specs())
+        pdf = pdf_export.build_pdf([sec], business="Test Farm")
+        assert pdf[:4] == b"%PDF"
+        if rid == "grain_invoices":
+            assert res.metrics["Open contracts"] == "1" and res.metrics["Balance due"] == "$2,300.00" and "Corn bushels" in res.metrics
+            open("/tmp/grain.pdf", "wb").write(pdf)
+        else:
+            t = res.tables[next(iter(res.tables))]
+            assert len(t["Trend"].iloc[0]) == 3 and res.drilldown and res.drilldown.table == next(iter(res.tables))
+            row = t.iloc[0].to_dict()
+            view = res.drilldown.view(row)
+            assert len(view.trend) == 3 and len(view.tables) == 1
+            assert not any("Trend" in str(c) for c in res.tables["Amounts by year"].columns)
+            open(f"/tmp/{rid}.pdf", "wb").write(pdf)
+
+
+def _asset(**kw):
+    from ledger import depreciation as d
+    base = dict(name="Tractor", cost=100000.0, date_in_service=__import__("datetime").date(2025, 5, 10))
+    base.update(kw)
+    return d.Asset(**base)
+
+
+def test_macrs_matches_irs_tables():
+    from ledger import depreciation as d
+    pct = lambda *a: [round(x * 100, 2) for x in d._macrs_rates(*a)]
+    assert pct("macrs_200", 5, "half_year", 1) == [20.0, 32.0, 19.2, 11.52, 11.52, 5.76]
+    assert pct("macrs_200", 5, "mid_quarter", 2) == [35.0, 26.0, 15.6, 11.01, 11.01, 1.38]
+    assert pct("macrs_200", 5, "mid_quarter", 11) == [5.0, 38.0, 22.8, 13.68, 10.94, 9.58]
+    assert pct("macrs_200", 7, "half_year", 1)[:4] == [14.29, 24.49, 17.49, 12.49]
+    assert pct("macrs_150", 15, "half_year", 1)[:7] == [5.0, 9.5, 8.55, 7.7, 6.93, 6.23, 5.9] and abs(sum(d._macrs_rates("macrs_150", 15, "half_year", 1)) - 1) < 1e-9
+    first = d._straight_line_months(27.5, 12 - 3 + 0.5)
+    assert round(first[0] * 100, 3) == 2.879 and round(first[1] * 100, 3) == 3.636 and abs(sum(first) - 1) < 1e-9
+
+
+def test_schedule_179_bonus_and_totals():
+    from ledger import depreciation as d
+    a = _asset(section_179=10000.0, bonus_pct=50.0, business_use_pct=80.0)     # business cost 80,000
+    sch = d.schedule(a, 2035).set_index("Year")
+    assert sch.loc[2025, "Section 179"] == 10000 and sch.loc[2025, "Bonus"] == 35000          # 50% of the 70,000 left
+    assert sch.loc[2025, "Regular"] == round(35000 * (2 / 7) * 0.5, 2)
+    assert abs(sch["Total"].sum() - 80000) < 0.05 and abs(sch.loc[2035, "Remaining basis"]) < 0.05
+    full = d.schedule(_asset(method="expensed"), 2027).set_index("Year")
+    assert full.loc[2025, "Total"] == 100000 and full.loc[2026, "Total"] == 0
+    sl = d.schedule(_asset(method="straight_line", recovery_years=10.0, salvage=10000.0, date_in_service=__import__("datetime").date(2025, 7, 1)), 2040).set_index("Year")
+    assert sl.loc[2025, "Total"] == 4500 and sl.loc[2026, "Total"] == 9000 and abs(sl["Total"].sum() - 90000) < 0.05
+
+
+def test_disposal_gain_and_loss():
+    from datetime import date
+    from ledger import depreciation as d
+    a = _asset(method="macrs_200", recovery_years=5.0, disposed_date=date(2027, 3, 1), sale_price=50000.0)
+    sch = d.schedule(a, 2030).set_index("Year")
+    assert sch.loc[2025, "Total"] == 20000 and sch.loc[2026, "Total"] == 32000
+    assert sch.loc[2027, "Total"] == round(19200 * 0.5, 2) and sch.loc[2028, "Total"] == 0       # half-year in the year of sale
+    sold = d.dispositions([a], 2027).iloc[0]
+    assert sold["Depreciation taken"] == 61600 and sold["Adjusted basis"] == 38400 and sold["Gain or loss"] == 11600
+    assert d.year_row(a, 2028) is None and d.dispositions([a], 2026).empty
+
+
+def test_validation_and_mid_quarter_test():
+    from datetime import date
+    from ledger import depreciation as d
+    assert d.validate(_asset()) == []
+    bad = d.validate(_asset(name=" ", cost=0, section_179=999999, recovery_years=6.0, business_use_pct=0))
+    assert len(bad) >= 4
+    assert any("mid-quarter" in p.lower() or "mid" in p.lower() for p in d.validate(_asset(convention="mid_month")))
+    q4 = [_asset(name="A", cost=10000, date_in_service=date(2025, 2, 1)), _asset(name="B", cost=20000, date_in_service=date(2025, 11, 1))]
+    share, applies = d.mid_quarter_test(q4, 2025)
+    assert abs(share - 2 / 3) < 1e-3 and applies
+    probs = d.convention_problems(q4)
+    assert len(probs) == 2 and all("mid-quarter" in x for x in probs["Problem"])
+
+
+def test_depreciation_store_is_safe_and_audited():
+    from datetime import date
+    from ledger import depreciation as d
+    path = tmp / "reg" / "dep.sqlite"
+    store = d.DepreciationStore(path)
+    assert (path.stat().st_mode & 0o077) == 0                                # owner-only file
+    evil = "x'); DROP TABLE assets;--"
+    i = store.add(_asset(name=evil, account_code="156f"), "owner")
+    got = store.get(i)
+    assert got.name == evil and got.date_in_service == date(2025, 5, 10) and got.disposed_date is None
+    got.cost = 120000.0
+    store.update(got, "owner")
+    assert store.get(i).cost == 120000.0
+    try:
+        store.add(_asset(cost=-1), "owner"); raise AssertionError("invalid asset was saved")
+    except ValueError:
+        pass
+    store.delete(i, "owner")
+    assert store.assets() == []
+    hist = store.history()
+    assert list(hist["action"])[::-1] == ["add", "update", "delete"] and set(hist["user"]) == {"owner"}
+
+
+def test_depreciation_reports_and_book_link():
+    if not _stand_in():
+        return
+    from datetime import date, datetime
+    import reports
+    from ledger import depreciation as d, runtime
+    from core import pdf_export
+    reports.load_all()
+    store = d.DepreciationStore(tmp / "dep2.sqlite")
+    acct = books.depreciable_accounts()
+    assert len(acct) and set(acct.columns) == {"guid", "code", "name"}
+    g, code = acct.iloc[0]["guid"], acct.iloc[0]["code"]
+    book = float(books.account_balances([g], 2025).iloc[0])
+    store.add(_asset(name="Linked", cost=max(book, 1000.0), account_guid=g, account_code=code), "owner")
+    store.add(_asset(name="Old", cost=30000, method="macrs_150", recovery_years=15.0, date_in_service=date(2022, 6, 1), category="Machinery"), "owner")
+    real = runtime.depreciation
+    runtime.depreciation = lambda: store
+    try:
+        allr = reports.all_reports(role="owner")
+        res = allr["depreciation_schedule"].run(year=2025, years_ahead=3)
+        sched = res.tables["Schedule"]
+        assert sched.iloc[-1]["Asset"] == "Total" and abs(sched.iloc[-1]["This year"] - d.total_for_year(store.assets(), 2025)) < 0.01
+        assert "Forecast" in res.tables and "Register vs books" in res.tables
+        chk = res.tables["Register vs books"].iloc[0]
+        assert abs(chk["Books balance"] - book) < 0.01
+        sec = pdf_export.Section("Depreciation", "", {}, datetime.now(), res.metrics, res.tables, res.notes,
+                                 money_columns=res.money_columns, line_charts=res.line_charts, chart_specs=res.chart_specs())
+        assert pdf_export.build_pdf([sec], business="Test Farm")[:4] == b"%PDF"
+        ex = allr["executive_summary"].run(year=2025)
+        t = ex.tables["Executive summary"].set_index("Account")["Amount"]
+        assert abs(t["DEPRECIATION"] + d.total_for_year(store.assets(), 2025)) < 0.01
+        assert abs(t["NET INCOME"] - (t["OIBDA"] + t["DEPRECIATION"])) < 0.01 and "Net income" in ex.metrics
+    finally:
+        runtime.depreciation = real
+    none = reports.all_reports(role="owner")["depreciation_schedule"].run(year=2025)
+    assert "No depreciation register" in next(iter(none.tables.values())).iloc[0, 0]
+    assert "depreciation_schedule" not in reports.all_reports(role="staff")
+
+
 def test_lease_blank_bonus_when_no_price():
     con = sqlite3.connect(DB)
     con.execute("DELETE FROM prices WHERE date LIKE '2025-%' AND commodity_guid IN (SELECT guid FROM commodities WHERE fullname='Soybeans')")

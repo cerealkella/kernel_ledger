@@ -11,6 +11,7 @@ from core import auth, pdf_export
 from reports.base import ChartSpec, Param, Report, chart_frame
 from core.site import APP_NAME, site
 from core.formatting import money_columns
+from core.sparkline import drop_series_columns, scale_row, series_columns
 
 auth.require_login()
 reports.load_all()
@@ -130,17 +131,57 @@ def show_record(rec: dict) -> None:
 
     names = list(result.tables)
 
-    def show_table(name: str) -> None:
-        df = result.tables[name]
+    def column_settings(df: pd.DataFrame) -> dict:
         dollars = set(money_columns(df, result.money_columns))
+        bars = series_columns(df)
         config = {}
         for col in df.columns:
-            if str(col) in dollars:
+            if col in bars:
+                mixed = df[col].map(lambda v: min(v) < 0 < max(v)).any()
+                config[col] = st.column_config.BarChartColumn(
+                    help="One bar per year, oldest first. Scaled to this row's largest year.",
+                    y_min=-1 if mixed else 0, y_max=1)
+            elif str(col) in dollars:
                 config[col] = st.column_config.NumberColumn(format="dollar")      # $1,234.50
             elif pd.api.types.is_float_dtype(df[col]):
                 config[col] = st.column_config.NumberColumn(format="%.2f")
-        st.dataframe(df, width="stretch", hide_index=True, column_config=config)
-        st.download_button("Download CSV", df.to_csv(index=False, float_format="%.2f").encode(), file_name=f"{slug(report.title)}-{slug(name)}.csv",
+        return config
+
+    def show_drill(view) -> None:
+        with st.container(border=True):
+            st.subheader(view.title)
+            if view.trend is not None and len(view.trend):
+                chart = view.trend.assign(year=view.trend["year"].astype(str))
+                st.markdown(f"**{view.trend_title or 'By year'}**")
+                st.bar_chart(chart, x="year", y="amount")
+            for tname, tdf in view.tables.items():
+                st.markdown(f"**{tname}**")
+                st.dataframe(tdf, width="stretch", hide_index=True, column_config={
+                    c: st.column_config.NumberColumn(format="dollar") for c in tdf.columns if c == "Amount"})
+                st.download_button("Download CSV", tdf.to_csv(index=False, float_format="%.2f").encode(),
+                                   file_name=f"{slug(view.title)}-{slug(tname)}.csv", mime="text/csv",
+                                   key=f"drill:{report.id}:{tname}", icon=":material/download:")
+
+    def show_table(name: str) -> None:
+        df = result.tables[name]
+        drill = result.drilldown if result.drilldown and result.drilldown.table == name else None
+        shown = df.copy()
+        for col in series_columns(shown):          # scale each row to its own largest year for the bars
+            shown[col] = shown[col].map(scale_row)
+        kwargs = {}
+        if drill:
+            st.caption(drill.hint)
+            kwargs = {"on_select": "rerun", "selection_mode": "single-row", "key": f"sel:{report.id}:{name}"}
+        event = st.dataframe(shown, width="stretch", hide_index=True, column_config=column_settings(df), **kwargs)
+        if drill:
+            rows = event.selection.rows if event is not None else []
+            if rows and rows[0] < len(df):
+                row = {k: (v.item() if hasattr(v, "item") else v) for k, v in df.iloc[rows[0]].to_dict().items()}
+                view = drill.view(row)
+                if view:
+                    show_drill(view)
+        out = drop_series_columns(df)
+        st.download_button("Download CSV", out.to_csv(index=False, float_format="%.2f").encode(), file_name=f"{slug(report.title)}-{slug(name)}.csv",
                            mime="text/csv", key=f"csv:{report.id}:{name}", icon=":material/download:")
 
     if len(names) == 1:
