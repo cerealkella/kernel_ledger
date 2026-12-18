@@ -34,7 +34,10 @@ class Settings:
 
     # Depreciation register (its own small SQLite file; never inside the books)
     depreciation_path: Path | None = None
-    depreciation_prefixes: tuple[str, ...] = ("156", "157", "162")    # account codes the editor offers when linking assets
+    depreciation_prefixes: tuple[str, ...] = ("156", "157", "158", "159", "160", "161", "162")    # account codes the editor offers when linking assets
+    # Expense account(s) that carry the non-cash "market depreciation" entry written when equipment is sold, which zeroes the
+    # asset's balance in the books. Tax depreciation comes from the register instead, so these never count as expenses.
+    market_depreciation_codes: tuple[str, ...] = ("590",)
 
     # Flexible-lease calculator
     lease_rent_codes: tuple[str, ...] = ("424b", "424c")      # cash-rent expense accounts
@@ -63,6 +66,7 @@ class Settings:
             grain_deduction_names=tuple(farm.get("grain_deduction_names", defaults["grain_deduction_names"].default)),
             depreciation_path=Path(dep["db_path"]).expanduser() if dep.get("db_path") else None,
             depreciation_prefixes=tuple(dep.get("account_prefixes", defaults["depreciation_prefixes"].default)),
+            market_depreciation_codes=tuple(str(c) for c in dep.get("market_depreciation_codes", defaults["market_depreciation_codes"].default)),
             lease_rent_codes=tuple(lease.get("rent_codes", defaults["lease_rent_codes"].default)),
             lease_base_action=str(lease.get("base_rent_entry_type", "Project")),
             lease_terms_section=str(lease.get("terms_section", "Vendor_Details")),

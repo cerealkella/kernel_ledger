@@ -264,6 +264,35 @@ def dispositions(assets: list[Asset], year: int) -> pd.DataFrame:
                                        "Sale price", "Gain or loss"])
 
 
+def capital_summary(assets: list[Asset], year: int) -> dict:
+    """The year's capital activity and depreciation, split the way the executive summary shows it.
+
+    purchased      full cost of assets placed in service this year (a capital outlay, not an expense)
+    sold           sale price of assets sold or retired this year; gain_loss is that less their adjusted basis (cost less depreciation taken)
+    carried_over   depreciation this year on assets placed in service in earlier years
+    new            deductions this year on assets placed in service this year: Section 179, bonus and regular
+    An asset bought and sold in the same year counts in both purchased and sold.
+    """
+    bought = [a for a in assets if a.date_in_service.year == year]
+    rows = [(a, year_row(a, year)) for a in assets]
+    carried = sum(r["Total"] for a, r in rows if r and a.date_in_service.year < year)
+    new_rows = [r for a, r in rows if r and a.date_in_service.year == year]
+    sold = dispositions(assets, year)
+    return {
+        "purchased": round(sum(a.cost for a in bought), 2), "purchased_count": len(bought),
+        "sold": round(float(sold["Sale price"].sum()), 2), "sold_count": len(sold),
+        "gain_loss": round(float(sold["Gain or loss"].sum()), 2),
+        "adjusted_basis": round(float(sold["Adjusted basis"].sum()), 2),
+        "carried_over": round(carried, 2),
+        "new": round(sum(r["Total"] for r in new_rows), 2),
+        "new_179": round(sum(r["Section 179"] for r in new_rows), 2),
+        "new_bonus": round(sum(r["Bonus"] for r in new_rows), 2),
+        "new_regular": round(sum(r["Regular"] for r in new_rows), 2),
+        "total": round(carried + sum(r["Total"] for r in new_rows), 2),
+        "unscheduled": [a.name for a in bought if a.method == "fully_depreciated"],
+    }
+
+
 def mid_quarter_test(assets: list[Asset], year: int) -> tuple[float, bool]:
     """The 40% test: share of the year's depreciable basis (not buildings, after Section 179) placed in service in
     the fourth quarter. Over 40% means every asset placed in service that year must use mid-quarter."""

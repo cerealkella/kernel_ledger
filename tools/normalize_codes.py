@@ -1,7 +1,7 @@
 """Plan an account-code tidy-up from your books. Read-only: it writes files, never touches the book.
 
     python tools/normalize_codes.py /path/to/business.gnucash --out ~/code-plan
-    python tools/normalize_codes.py books.gnucash --out plan --bases 156 157 158 162
+    python tools/normalize_codes.py books.gnucash --out plan --bases 156 157 158 159 160 161 162
 
 Writes into --out:
     code_mapping.csv      old -> new code for every account that changes (review this first)

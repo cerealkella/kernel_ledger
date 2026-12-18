@@ -46,13 +46,20 @@ def cash_reconciliation(b: Books, year: int) -> Check:
     if ok:
         return Check(name, "Pass", 0, "Cash-basis activity plus last year's balances equals the cash balances in the book.")
     difference = float(table.iloc[-1, 1])
-    harvest = float(b.excluded_transactions(year)["Harvest income posted to grain inventory"]["Amount"].sum())
-    shown = pd.concat([table, pd.DataFrame([("Cash activity on harvest income accounts (left out on purpose)", harvest),
-                                            ("Difference not explained", difference + harvest)], columns=table.columns)], ignore_index=True)
-    if abs(difference + harvest) < TOLERANCE:
+    ex = b.excluded_transactions(year)
+    harvest = float(ex["Harvest income posted to grain inventory"]["Amount"].sum())
+    market = float(ex["Market depreciation on sold equipment"]["Amount"].sum())
+    rows = [("Cash activity on harvest income accounts (left out on purpose)", harvest)]
+    if abs(market) > 0:
+        rows.append(("Market depreciation on sold equipment (left out on purpose)", market))
+    rows.append(("Difference not explained", difference + harvest + market))
+    shown = pd.concat([table, pd.DataFrame(rows, columns=table.columns)], ignore_index=True)
+    if abs(difference + harvest + market) < TOLERANCE:
+        extra = (f" and the market-depreciation entries on sold equipment ({', '.join(b.s.market_depreciation_codes)}), which are a non-cash write-off"
+                 if abs(market) > 0 else "")
         return Check(name, "Review", 1, "The whole difference is cash received or paid through harvest income accounts "
                      f"({', '.join(b.s.harvest_income_codes)}), which the cash-basis reports leave out because harvest is recorded in "
-                     "grain inventory. See Excluded transactions. If those entries belong in cash-basis income, they need a different account.", shown)
+                     f"grain inventory{extra}. See Excluded transactions. If those entries belong in cash-basis income, they need a different account.", shown)
     return Check(name, "Fail", 1, "Cash-basis activity does not add up to the cash balances in the book, even after allowing for harvest "
                  "income accounts. Look for a transaction dated in the wrong year, an unposted invoice, or an entry in Excluded transactions "
                  "that should not be there.", shown)

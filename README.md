@@ -115,7 +115,7 @@ books, kept out of git). The dashboard still never writes to GnuCash. Only the o
   computed the way the IRS tables are built and are tested against them (the 7-year table can differ by a cent
   in a year because the IRS rounds each year). Bonus is a percentage you enter per asset, because the rate depends on
   the property and the law at the time.
-* **Import from GnuCash** lists accounts with codes starting 156, 157 or 162 (change `account_prefixes` in the
+* **Import from GnuCash** lists accounts with codes starting 156 through 162 (change `account_prefixes` in the
   secrets) that are not on the schedule yet. Click one and add it. Each starts as **already fully depreciated**
   (no deductions, nothing remaining), so adding it changes no report numbers until you switch its method.
   The editor pre-fills the cost from the account's book balance, the placed-in-service date from the account's
@@ -125,7 +125,15 @@ books, kept out of git). The dashboard still never writes to GnuCash. Only the o
   the year, totals by category, a forecast with a graph, gains and losses on sales, and **Register vs books**, which
   compares each linked account's balance in GnuCash with the register's cost. It also applies the 40% fourth-quarter test and
   flags assets that should (or need not) use mid-quarter.
-* **Executive summary** gains Depreciation and Net income lines once the register exists.
+* **Executive summary** runs from income and expenses to **taxable income**: operating income, plus **income from assets sold**
+  (sale proceeds less the asset's adjusted basis, i.e. cost less depreciation taken, so fully depreciated assets count at their
+  full sale price), less depreciation split into **carried over** (this year's depreciation on assets placed in service in
+  earlier years) and **new** (Section 179, bonus and regular on assets placed in service this year). Two information tables
+  follow and are not part of taxable income. **Capital purchases and sales** shows new assets purchased, sale proceeds, adjusted
+  basis, the gain or loss, and compares the register with the cash that moved through your equipment accounts, flagging a
+  difference (usually a purchase or sale missing from the register). **Assets and liabilities (information only)** shows net
+  assets acquired and net liabilities taken on (borrowed less repaid) for the year. Assets placed in service this year but still
+  marked already fully depreciated are flagged, since they take no depreciation.
 * Every add, change and delete is written to a change log in the register and to the audit log.
 * Back the file up with your other data. Disposals follow the convention for the year of sale. This is a working
   schedule, not tax advice: check it against your return and with your preparer.
@@ -135,7 +143,7 @@ books, kept out of git). The dashboard still never writes to GnuCash. Only the o
 Keeps each 3-digit base and gives every equipment account a numbered suffix, so `156f`, `156gg` and two different `156p`
 accounts become `156-01`, `156-02`, `156-03`, `156-04`. Oldest first transaction gets the lowest number.
 
-    python tools/normalize_codes.py /path/to/business.gnucash --out ~/code-plan      # default bases 156 157 158 162
+    python tools/normalize_codes.py /path/to/business.gnucash --out ~/code-plan      # default bases 156 through 162
 
 It opens the book read-only and writes `code_mapping.csv` (review this), `skipped.csv`, `apply_codes.sql`, `undo_codes.sql` and
 `update_register.sql`. To apply: close GnuCash, copy the `.gnucash` file, run `sqlite3 copy.gnucash < apply_codes.sql`, open the
@@ -257,3 +265,17 @@ Each run gets a **Download PDF** button and a **Download CSV** per table. The **
 - Serve the site over HTTPS (Streamlit Community Cloud and most hosts do this by default).
 - Report data is held in memory per signed-in session. If your source data is sensitive, keep it out of the public repo and load it from a private location.
 - If you later want Google/Microsoft sign-in or stay-logged-in cookies, Streamlit's built-in `st.login()` (OIDC) can replace `core/auth.py`.
+
+
+### How equipment sales are booked
+
+In your books a sale is a negative entry in the asset's account (against cash), with the leftover balance written off through a non-cash
+"market depreciation" expense (account 590 by default; change `market_depreciation_codes` under `[depreciation]`). That entry is a
+write-off, not a real expense, so Kernel Ledger leaves it out of expenses and operating income (it is listed under *Excluded transactions*
+as "Market depreciation on sold equipment"). Income from assets sold comes from the register's sale price, and the executive summary adds a
+*Sales: books against register* table that compares each sale found in the books with the register, flagging a sale that has not been marked
+sold, a price that differs, or a register sale with no proceeds in the books.
+
+A sale is found in the books as money received into an equipment account (156 through 162): cash in, the asset credited. Each one counts as
+income from assets sold even when the register has not been marked sold. If the asset is linked in the register, its adjusted basis is
+used (the register is not changed); if no register asset is linked, the whole amount counts, because there is no basis to subtract.

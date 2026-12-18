@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-DEFAULT_BASES = ("156", "157", "158", "162")
+DEFAULT_BASES = ("156", "157", "158", "159", "160", "161", "162")
 OLD_FORM = re.compile(r"^(\d{3})([A-Za-z]+)$")
 NEW_FORM = re.compile(r"^(\d{3})-(\d+)$")
 SCOPE_TYPES = ("ASSET",)

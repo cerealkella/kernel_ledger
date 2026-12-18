@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+from dataclasses import replace
 from datetime import date, datetime
 
 import pandas as pd
@@ -36,30 +37,107 @@ if runtime.configured():          # otherwise this module registers nothing
 
     # ------------------------------------------------------ financial statements
     @register("Executive summary", category="Financial statements",
-              description="Cash-basis income, expenses and operating income before depreciation.",
+              description="Cash-basis income and expenses through to taxable income (with a depreciation register), plus assets and liabilities for information.",
               params=[YEAR])
     def executive_summary(year):
         books = runtime.business()
         df = books.executive_summary(year)
+        df = df[df["Account"].isin(["INCOME", "EXPENSE", "OIBDA"])].reset_index(drop=True)    # taxable-income lines only
         amt = df.set_index("Account")["Amount"]
         monthly = books.monthly_income_expense(year).melt(
             id_vars="month", value_vars=["Income", "Expenses", "Net operating income"],
             var_name="series", value_name="value")
         metrics = {"Income": money(amt.get("INCOME", 0)), "Expenses": money(amt.get("EXPENSE", 0)),
                    "Operating income (OIBDA)": money(amt.get("OIBDA", 0))}
-        notes = "Depreciation is not included: no depreciation register is configured ([depreciation] db_path)."
+        notes = "Depreciation and income from assets sold are not included: no depreciation register is configured ([depreciation] db_path)."
+
+        # Assets and liabilities are information only: they are not part of taxable income
+        tx = books.farm_cash_transactions(year)
+        by_type = tx.groupby("account_type")["amt"].sum()
+        assets_acquired = -float(by_type.get("ASSET", 0.0))        # cash out to asset accounts, net of sales, shown as an increase
+        liabilities_taken = float(by_type.get("LIABILITY", 0.0))   # borrowed less repaid, shown as an increase
+        tables = {"Assets and liabilities (information only)": pd.DataFrame({
+            "Item": ["Net assets acquired (purchases less sales)", "Net liabilities taken on (borrowed less repaid)",
+                     "Assets acquired less liabilities taken on"],
+            "Amount": [assets_acquired, liabilities_taken, assets_acquired - liabilities_taken]})}
+        info_note = ("Assets and liabilities are cash-basis movements for the year and are not part of taxable income: net assets acquired is "
+                     "what went into asset accounts less what came out, and net liabilities taken on is new borrowing less repayments.")
+        notes = f"{notes} {info_note}"
+
         store = runtime.depreciation()
         if store is not None:
-            depreciation = dep.total_for_year(store.assets(), year)
-            net = float(amt.get("OIBDA", 0)) - depreciation
-            df = pd.concat([df, pd.DataFrame({"Account": ["DEPRECIATION", "NET INCOME"], "Amount": [-depreciation, net]})],
-                           ignore_index=True)
-            metrics["Depreciation"] = money(-depreciation)
-            metrics["Net income"] = money(net)
-            notes = ("Depreciation comes from your depreciation register (tax deductions, including Section 179 and bonus). "
-                     "Net income is operating income less depreciation.")
+            assets = store.assets()
+            # Sales are found in the books too: money into an equipment account (cash in, asset credited). Each one counts as
+            # income from assets sold even if the register has not been marked, so a sale cannot go missing.
+            booked = books.equipment_sales(year)
+            by_guid = {a.account_guid: a for a in assets if a.account_guid}
+            reg_sold = {g: a for g, a in by_guid.items() if a.disposed_date and a.disposed_date.year == year}
+            adjusted, unlinked, sales_rows = list(assets), 0.0, []
+            for r in booked.itertuples():
+                a = reg_sold.pop(r.account_guid, None)
+                linked = by_guid.get(r.account_guid)
+                if a is not None:
+                    status = "Matches the register" if abs(a.sale_price - r.Proceeds) <= 1 else "Price differs (register price used)"
+                    shown = a.sale_price
+                elif linked is not None and linked.disposed_date is None:
+                    when = max(r._4.date(), linked.date_in_service)
+                    adjusted[adjusted.index(linked)] = replace(linked, disposed_date=when, sale_price=r.Proceeds)
+                    status, shown = "Counted from the books (register asset not marked sold)", r.Proceeds
+                elif linked is not None:
+                    status, shown = "Register shows it sold in another year, not counted", linked.sale_price
+                else:
+                    unlinked += r.Proceeds
+                    status, shown = "Counted from the books (no register asset, so no basis)", r.Proceeds
+                sales_rows.append({"Account": r.Account, "Proceeds in books": r.Proceeds, "Counted": shown, "Check": status})
+            for a in reg_sold.values():
+                sales_rows.append({"Account": f"{a.account_code} {a.name}".strip(), "Proceeds in books": 0.0,
+                                   "Counted": a.sale_price, "Check": "Sold in register, no proceeds found in the books"})
+            cap = dep.capital_summary(adjusted, year)
+            if unlinked:
+                n = sum(1 for x in sales_rows if x["Check"].startswith("Counted from the books (no register"))
+                cap["sold"] = round(cap["sold"] + unlinked, 2)
+                cap["gain_loss"] = round(cap["gain_loss"] + unlinked, 2)
+                cap["sold_count"] += n
+            taxable = float(amt.get("OIBDA", 0)) + cap["gain_loss"] - cap["total"]
+            df = pd.concat([df, pd.DataFrame({
+                "Account": ["INCOME FROM ASSETS SOLD", "DEPRECIATION CARRIED OVER", "NEW DEPRECIATION (incl. Section 179)",
+                            "TOTAL DEPRECIATION", "TAXABLE INCOME"],
+                "Amount": [cap["gain_loss"], -cap["carried_over"], -cap["new"], -cap["total"], taxable]})], ignore_index=True)
+            capital = pd.DataFrame({
+                "Item": ["New assets purchased", "Assets sold: sale proceeds", "Less adjusted basis of assets sold",
+                         "Income from assets sold (gain or loss)", "Net capital spending (purchases less proceeds)"],
+                "Count": [str(cap["purchased_count"]), str(cap["sold_count"]), "", "", ""],
+                "Amount": [-cap["purchased"], cap["sold"], -cap["adjusted_basis"], cap["gain_loss"], cap["sold"] - cap["purchased"]]})
+            equip = tx[(tx["account_type"] == "ASSET") & tx["account_code"].astype(str).str.startswith(tuple(books.s.depreciation_prefixes))]
+            spent = float(equip["amt"].sum())
+            gap = round(spent - (cap["sold"] - cap["purchased"]), 2)
+            capital = pd.concat([capital, pd.DataFrame({"Item": ["Cash through equipment accounts in the books", "Difference to review"],
+                                                        "Count": ["", ""], "Amount": [spent, gap]})], ignore_index=True)
+            tables = {"Capital purchases and sales": capital, **tables}
+            if sales_rows:
+                tables["Sales: books against register"] = pd.DataFrame(sales_rows)
+            metrics.update({"Income from assets sold": money(cap["gain_loss"]), "Total depreciation": money(-cap["total"]),
+                            "Carried over": money(-cap["carried_over"]), "New depreciation": money(-cap["new"]),
+                            "Taxable income": money(taxable), "New assets purchased": money(cap["purchased"]),
+                            "Assets sold": money(cap["sold"])})
+            notes = ["Taxable income is operating income, plus income from assets sold, less total depreciation. Income from assets sold is the "
+                     "sale proceeds less the asset's adjusted basis (its cost less the depreciation taken), so assets that were fully "
+                     "depreciated count at their full sale price. Depreciation comes from your depreciation register: carried over is this year's "
+                     "depreciation on assets placed in service in earlier years; new is Section 179, bonus and regular depreciation on assets "
+                     "placed in service this year. New assets purchased is capital, so it is not an expense. " + info_note]
+            if abs(gap) > 1:
+                notes.append(f"The books moved {money(spent)} through equipment accounts but the register implies {money(cap['sold'] - cap['purchased'])}. "
+                             "A purchase or sale may be missing from the register, or the in-service date may be in another year.")
+            notes.append("A sale in your books is a negative entry in the asset's account, with the leftover balance written off through the "
+                         "non-cash market-depreciation account, so it is not income there. It is brought in here as income from assets sold, "
+                         "taken from the sales found in your equipment accounts (cash in, asset credited), using the register's price and basis where the asset is "
+                         "there, and the market-depreciation account is left out of expenses so it is not deducted twice.")
+            if cap["unscheduled"]:
+                notes.append(f"{len(cap['unscheduled'])} asset(s) placed in service this year are still marked already fully depreciated "
+                             f"({', '.join(cap['unscheduled'][:4])}{'...' if len(cap['unscheduled']) > 4 else ''}), so they take no depreciation yet.")
+            notes = " ".join(notes)
         return ReportResult(
-            tables={"Executive summary": df},
+            tables={"Executive summary": df, **tables},
             metrics=metrics,
             chart=ChartSpec("Executive summary", x="Account", y=["Amount"], kind="bar",
                             title="Income, expenses and operating income"),

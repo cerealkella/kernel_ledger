@@ -575,7 +575,7 @@ def test_excluded_transactions_account_for_every_row():
     cleaned = books.cleaned_cash_transactions(2025)
     harvest = parts["Harvest income posted to grain inventory"]
     assert len(harvest) == int(cleaned["account_code"].astype("string").isin(["301c", "303b"]).sum())
-    assert kept == len(cleaned) - len(harvest)
+    assert kept == len(cleaned) - len(harvest) - len(parts["Market depreciation on sold equipment"])
     assert len(parts["Transfers between cash accounts"]) > 0 and len(parts["Repeated lines (counted once)"]) > 0
     assert len(parts["Scheduled-transaction templates"]) == 12, "6 scheduled-transaction templates x 2 splits in 2025"
     no_cash = parts["Transactions with no cash account"]
@@ -599,7 +599,7 @@ def test_every_split_is_counted_once_in_the_cash_basis():
             SELECT -SUM(s.value_num * 1.0 / s.value_denom) FROM splits s
             JOIN accounts a ON a.guid = s.account_guid JOIN transactions t ON t.guid = s.tx_guid
             WHERE t.post_date LIKE ? AND a.account_type NOT IN {cash} AND (s.action IS NULL OR s.action <> 'Payment')
-              AND (a.code IS NULL OR a.code NOT IN ('301c', '303b'))
+              AND (a.code IS NULL OR a.code NOT IN ('301c', '303b', '590'))
               AND a.parent_guid NOT IN (SELECT guid FROM accounts WHERE name = 'Template Root')
               AND s.tx_guid IN (SELECT s2.tx_guid FROM splits s2 JOIN accounts a2 ON a2.guid = s2.account_guid
                                 WHERE a2.account_type IN {cash})""", (f"{year}-%",)).fetchone()[0]
@@ -607,7 +607,7 @@ def test_every_split_is_counted_once_in_the_cash_basis():
     # one concrete case: a sale split across two cash accounts is income once, not twice
     row = con.execute(f"""SELECT s.guid, s.value_num * 1.0 / s.value_denom FROM splits s JOIN accounts a ON a.guid = s.account_guid
         JOIN transactions t ON t.guid = s.tx_guid WHERE t.description = 'Split sale' AND t.post_date LIKE '2025-%'
-          AND a.account_type = 'INCOME' AND a.code NOT IN ('301c', '303b') LIMIT 1""").fetchone()
+          AND a.account_type = 'INCOME' AND a.code NOT IN ('301c', '303b', '590') LIMIT 1""").fetchone()
     con.close()
     mine = books.farm_cash_transactions(2025)
     one = mine[mine["split_guid"] == row[0]]
@@ -619,7 +619,8 @@ def test_cash_reconciliation_ties_out_exactly():
     accounts that the reports leave out on purpose, and nothing else."""
     for year in (2024, 2025, 2026):
         ok, table = books.sanity_check(year)
-        harvest = books.excluded_transactions(year)["Harvest income posted to grain inventory"]["Amount"].sum()
+        ex = books.excluded_transactions(year)
+        harvest = ex["Harvest income posted to grain inventory"]["Amount"].sum() + ex["Market depreciation on sold equipment"]["Amount"].sum()
         assert abs(table.iloc[-1, 1] + harvest) < 0.01, (year, table.iloc[-1, 1], harvest)
 
 
@@ -685,7 +686,7 @@ def test_data_validation_catches_each_problem():
         WHERE s.tx_guid IN (SELECT s2.tx_guid FROM splits s2 JOIN accounts a2 ON a2.guid = s2.account_guid
                             WHERE a2.account_type IN {cash} GROUP BY s2.tx_guid HAVING COUNT(DISTINCT a2.guid) >= 2)
           AND a.account_type NOT IN {cash} AND (s.action IS NULL OR s.action <> 'Payment')
-          AND (a.code IS NULL OR a.code NOT IN ('301c', '303b')) AND t.post_date LIKE '2025-%'""").fetchone()[0]
+          AND (a.code IS NULL OR a.code NOT IN ('301c', '303b', '590')) AND t.post_date LIKE '2025-%'""").fetchone()[0]
     con.close()
     assert once.status == "Info" and once.items == expected_splits > 0, (once.items, expected_splits)    # found them all, independently
     assert (once.detail["Cash accounts"] >= 2).all() and "counted once" in once.meaning
@@ -954,10 +955,28 @@ def test_depreciation_reports_and_book_link():
         assert pdf_export.build_pdf([sec], business="Test Farm")[:4] == b"%PDF"
         ex = allr["executive_summary"].run(year=2025)
         t = ex.tables["Executive summary"].set_index("Account")["Amount"]
-        assert abs(t["DEPRECIATION"] + d.total_for_year(store.assets(), 2025)) < 0.01
-        assert abs(t["NET INCOME"] - (t["OIBDA"] + t["DEPRECIATION"])) < 0.01 and "Net income" in ex.metrics
+        cap = d.capital_summary(store.assets(), 2025)
+        assert not {"ASSET", "LIABILITY", "DEPRECIATION", "NET INCOME"} & set(t.index)               # liabilities and assets are information only
+        assert abs(t["TOTAL DEPRECIATION"] + d.total_for_year(store.assets(), 2025)) < 0.01
+        assert abs(t["DEPRECIATION CARRIED OVER"] + cap["carried_over"]) < 0.01 and abs(t["NEW DEPRECIATION (incl. Section 179)"] + cap["new"]) < 0.01
+        assert abs(t["INCOME FROM ASSETS SOLD"] - cap["gain_loss"]) < 0.01
+        assert abs(t["TAXABLE INCOME"] - (t["OIBDA"] + t["INCOME FROM ASSETS SOLD"] + t["TOTAL DEPRECIATION"])) < 0.01 and "Taxable income" in ex.metrics
+        assert list(t.index[:4]) == ["INCOME", "EXPENSE", "OIBDA", "INCOME FROM ASSETS SOLD"] and t.index[-1] == "TAXABLE INCOME"
+        capital = ex.tables["Capital purchases and sales"].set_index("Item")["Amount"]
+        assert abs(capital["New assets purchased"] + cap["purchased"]) < 0.01 and "Difference to review" in capital.index
+        assert abs(capital["Assets sold: sale proceeds"] + capital["Less adjusted basis of assets sold"] - capital["Income from assets sold (gain or loss)"]) < 0.01
+        info = ex.tables["Assets and liabilities (information only)"].set_index("Item")["Amount"]
+        by_type = books.farm_cash_transactions(2025).groupby("account_type")["amt"].sum()
+        assert abs(info["Net assets acquired (purchases less sales)"] + by_type["ASSET"]) < 0.01
+        assert abs(info["Net liabilities taken on (borrowed less repaid)"] - by_type["LIABILITY"]) < 0.01
+        sec2 = pdf_export.Section("Executive summary", "", {}, datetime.now(), ex.metrics, ex.tables, ex.notes,
+                                  money_columns=ex.money_columns, chart_specs=ex.chart_specs())
+        assert pdf_export.build_pdf([sec2], business="Test Farm")[:4] == b"%PDF"
     finally:
         runtime.depreciation = real
+    plain = reports.all_reports(role="owner")["executive_summary"].run(year=2025)           # no register: still no asset or liability rows
+    assert set(plain.tables["Executive summary"]["Account"]) == {"INCOME", "EXPENSE", "OIBDA"}
+    assert "Assets and liabilities (information only)" in plain.tables
     none = reports.all_reports(role="owner")["depreciation_schedule"].run(year=2025)
     assert "No depreciation register" in next(iter(none.tables.values())).iloc[0, 0]
     assert "depreciation_schedule" not in reports.all_reports(role="staff")
@@ -1231,6 +1250,34 @@ def test_normalize_tool_writes_job_files():
     assert "INSERT INTO jobs" not in (out / "apply_jobs.sql").read_text()
 
 
+def test_capital_summary_splits_purchases_sales_and_depreciation():
+    from datetime import date
+    from ledger import depreciation as d
+    A = _asset(name="New tractor", cost=100000.0, section_179=40000.0)                          # placed in service 2025-05-10
+    B = _asset(name="Planter", cost=90000.0, date_in_service=date(2021, 5, 1))                   # year 5 of 7
+    C = _asset(name="Sold truck", cost=30000.0, method="macrs_200", recovery_years=5.0, date_in_service=date(2022, 3, 1),
+               disposed_date=date(2025, 8, 1), sale_price=12000.0)
+    D = _asset(name="Bought and sold", cost=10000.0, method="macrs_200", recovery_years=5.0, date_in_service=date(2025, 2, 1),
+               disposed_date=date(2025, 9, 1), sale_price=9000.0)
+    E = _asset(name="Imported", cost=5000.0, method="fully_depreciated", date_in_service=date(2025, 3, 3))
+    F = _asset(name="Sold last year", cost=20000.0, date_in_service=date(2019, 1, 1), disposed_date=date(2024, 6, 1), sale_price=7000.0)
+    cap = d.capital_summary([A, B, C, D, E, F], 2025)
+    assert cap["purchased"] == 115000.0 and cap["purchased_count"] == 3                         # A, D and E; nothing else
+    assert cap["sold"] == 21000.0 and cap["sold_count"] == 2                                     # C and D, not last year's sale
+    seven = d._macrs_rates("macrs_200", 7, "half_year", 1)
+    assert cap["new_179"] == 40000.0 and cap["new_bonus"] == 0.0
+    assert abs(cap["new_regular"] - round(60000 * seven[0] + 1000, 2)) < 0.01                   # A's first year plus D's half-year 20%
+    assert abs(cap["new"] - (40000 + 60000 * seven[0] + 1000)) < 0.01
+    five = d._macrs_rates("macrs_200", 5, "half_year", 1)
+    assert abs(cap["carried_over"] - round(90000 * seven[4] + 30000 * five[3] * 0.5, 2)) < 0.02   # B's fifth year, C's fourth year, half in the year of sale
+    assert abs(cap["total"] - (cap["new"] + cap["carried_over"])) < 0.01 and cap["total"] == d.total_for_year([A, B, C, D, E, F], 2025)
+    assert cap["unscheduled"] == ["Imported"]
+    assert abs(cap["gain_loss"] - (21000 - sum(d.dispositions([C, D], 2025)["Adjusted basis"]))) < 0.01
+    assert abs(cap["adjusted_basis"] - sum(d.dispositions([C, D], 2025)["Adjusted basis"])) < 0.01 and abs(cap["sold"] - cap["adjusted_basis"] - cap["gain_loss"]) < 0.01
+    quiet = d.capital_summary([B], 2025)
+    assert quiet["purchased"] == quiet["sold"] == quiet["new"] == 0 and quiet["carried_over"] > 0
+
+
 def test_lease_blank_bonus_when_no_price():
     con = sqlite3.connect(DB)
     con.execute("DELETE FROM prices WHERE date LIKE '2025-%' AND commodity_guid IN (SELECT guid FROM commodities WHERE fullname='Soybeans')")
@@ -1240,3 +1287,77 @@ def test_lease_blank_bonus_when_no_price():
     soy = table[table["Crop"] == "Soybeans"].iloc[0]
     assert pd.notna(corn["Bonus"]) and pd.isna(soy["Bonus"]) and pd.isna(soy["Adjusted Rent"])
     assert any("South 40" in w and "no bid price" in w for w in warnings), warnings
+
+
+def test_sales_in_books_are_checked_against_register():
+    """A sale is a negative entry in the equipment account; the report lines it up with the register's sold assets."""
+    if not _stand_in():
+        return
+    from datetime import date
+    import reports
+    import pandas as pd
+    from ledger import depreciation as d, runtime
+    reports.load_all()
+    store = d.DepreciationStore(tmp / "dep_sales.sqlite")
+    store.add(_asset(name="Matched", cost=20000, account_guid="g1", account_code="156-01", date_in_service=date(2018, 1, 1),
+                     disposed_date=date(2025, 6, 1), sale_price=8000.0), "owner")
+    store.add(_asset(name="Wrong price", cost=20000, account_guid="g2", account_code="156-02", date_in_service=date(2018, 1, 1),
+                     disposed_date=date(2025, 6, 1), sale_price=5000.0), "owner")
+    store.add(_asset(name="Register only", cost=9000, account_guid="g4", account_code="156-04", date_in_service=date(2018, 1, 1),
+                     disposed_date=date(2025, 7, 1), sale_price=1000.0), "owner")
+    fake = pd.DataFrame({"account_guid": ["g1", "g2", "g3"], "Account": ["156-01 A", "156-02 B", "156-03 C"],
+                         "Proceeds": [8000.0, 6500.0, 2000.0], "Last date": pd.to_datetime(["2025-06-01"] * 3)})
+    real_store, real_sales = runtime.depreciation, Books.equipment_sales
+    runtime.depreciation = lambda: store
+    Books.equipment_sales = lambda self, year: fake
+    try:
+        res = reports.all_reports(role="owner")["executive_summary"].run(year=2025)
+    finally:
+        runtime.depreciation, Books.equipment_sales = real_store, real_sales
+    t = res.tables["Sales: books against register"].set_index("Account")["Check"]
+    assert t["156-01 A"] == "Matches the register" and t["156-02 B"].startswith("Price differs")
+    assert t["156-03 C"].startswith("Counted from the books (no register") and "Sold in register" in t["156-04 Register only"]
+    assert "market-depreciation" in res.notes
+    ex = res.tables["Executive summary"].set_index("Account")["Amount"]
+    assert "INCOME FROM ASSETS SOLD" in ex.index and "TAXABLE INCOME" in ex.index
+    # Matched and mispriced use the register (8000 and 5000 against 20000 cost, fully depreciated by default or per method);
+    # the unregistered 2000 sale counts whole. Nothing is dropped.
+    cap = res.tables["Capital purchases and sales"].set_index("Item")
+    assert cap.loc["Assets sold: sale proceeds", "Amount"] == 8000 + 5000 + 1000 + 2000
+
+
+def test_market_depreciation_is_not_an_expense():
+    """The non-cash write-off on a sold asset must never reach expenses or operating income."""
+    codes = books.s.market_depreciation_codes
+    assert "590" in codes
+    for y in (2024, 2025, 2026):
+        tx = books.farm_cash_transactions(y)
+        assert not tx["account_code"].astype(str).isin(codes).any()
+
+
+def test_unmarked_sale_in_books_reaches_taxable_income():
+    """A sale booked as cash in / asset credited counts even when the linked register asset was never marked sold."""
+    if not _stand_in():
+        return
+    from datetime import date
+    import reports
+    import pandas as pd
+    from ledger import depreciation as d, runtime
+    reports.load_all()
+    store = d.DepreciationStore(tmp / "dep_unmarked.sqlite")
+    store.add(_asset(name="Old baler", cost=40000, account_guid="gx", account_code="158-01", date_in_service=date(2015, 1, 1)), "owner")
+    fake = pd.DataFrame({"account_guid": ["gx"], "Account": ["158-01 Old baler"], "Proceeds": [7000.0],
+                         "Last date": pd.to_datetime(["2025-05-05"])})
+    real_store, real_sales = runtime.depreciation, Books.equipment_sales
+    runtime.depreciation = lambda: store
+    Books.equipment_sales = lambda self, year: fake
+    try:
+        before = reports.all_reports(role="owner")["executive_summary"].run(year=2024)
+        res = reports.all_reports(role="owner")["executive_summary"].run(year=2025)
+    finally:
+        runtime.depreciation, Books.equipment_sales = real_store, real_sales
+    ex = res.tables["Executive summary"].set_index("Account")["Amount"]
+    assert ex["INCOME FROM ASSETS SOLD"] == 7000.0, ex["INCOME FROM ASSETS SOLD"]       # 10-year-old 7-yr asset: fully depreciated
+    assert "Counted from the books (register asset not marked sold)" in res.tables["Sales: books against register"]["Check"].tolist()
+    assert store.assets()[0].disposed_date is None                                           # the register itself is untouched
+    assert books.s.depreciation_prefixes == ("156", "157", "158", "159", "160", "161", "162")

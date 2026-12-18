@@ -127,6 +127,7 @@ class Books:
         "Payments (A/R and A/P settlements)": "Payments that settle an invoice or bill. The invoice or bill itself is what counts.",
         "Repeated lines (counted once)": "A transaction that touches two or more cash accounts lists each income or expense line once per cash account. Only the first is counted, so the line is not counted twice.",
         "Harvest income posted to grain inventory": "Harvest is recorded in grain inventory, not as cash income, so it is left out of cash-basis income.",
+        "Market depreciation on sold equipment": "The non-cash write-off that zeroes a sold asset's balance in the books. It is not a cash expense, and tax depreciation comes from the depreciation register.",
         "Transactions with no cash account": "Journal entries that touch no bank, cash, card, A/R or A/P account (for example depreciation or opening balances).",
         "Grain inventory deductions": "Basis, hedging, checkoff and similar entries are not counted when grain on hand is valued. Inventory is cumulative, so this lists every such entry through the end of the year.",
         "Scheduled-transaction templates": "GnuCash keeps scheduled transactions in hidden template accounts. They are not real money.",
@@ -134,7 +135,8 @@ class Books:
     }
 
     CASH_BASIS_REASONS = ("Transfers between cash accounts", "Payments (A/R and A/P settlements)",
-                          "Repeated lines (counted once)", "Harvest income posted to grain inventory")
+                          "Repeated lines (counted once)", "Harvest income posted to grain inventory",
+                          "Market depreciation on sold equipment")
 
     def excluded_transactions(self, year: int) -> dict[str, pd.DataFrame]:
         """Everything the cash-basis reports leave out for `year`, grouped by the reason.
@@ -154,6 +156,9 @@ class Books:
         payment = ~transfer & (base["split_action"] == "Payment")
         repeated = ~transfer & ~payment & base.duplicated("split_guid")        # same split, listed again for another cash account
         harvest = ~transfer & ~payment & ~repeated & base["account_code"].astype("string").isin(list(self.s.harvest_income_codes))
+
+        market = (~transfer & ~payment & ~repeated & ~harvest
+                  & base["account_code"].astype("string").isin(list(self.s.market_depreciation_codes)))
 
         stock = self.stock(year)
         stock = stock[stock["src_name"].isin(self.s.grain_deduction_names)]
@@ -180,6 +185,7 @@ class Books:
                  "Payments (A/R and A/P settlements)": tidy(base[payment]),
                  "Repeated lines (counted once)": tidy(base[repeated]),
                  "Harvest income posted to grain inventory": tidy(base[harvest]),
+                 "Market depreciation on sold equipment": tidy(base[market]),
                  "Transactions with no cash account": no_cash.reset_index(drop=True),
                  "Grain inventory deductions": stock_rows,
                  "Scheduled-transaction templates": templates.reset_index(drop=True),
@@ -435,7 +441,9 @@ class Books:
     def farm_cash_transactions(self, year=0) -> pd.DataFrame:
         tx = self.cleaned_cash_transactions(year)
         code = tx["account_code"].astype("string")
-        tx = tx[~code.isin(list(self.s.harvest_income_codes))].copy()   # harvest income is posted to inventory
+        # harvest income is posted to inventory; market depreciation on a sold asset is a non-cash write-off, and the
+        # real depreciation comes from the register
+        tx = tx[~code.isin(list(self.s.harvest_income_codes) + list(self.s.market_depreciation_codes))].copy()
         code = tx["account_code"].astype("string")
 
         masks = {r["prefix"]: code.str.startswith(r["prefix"], na=False) for r in self.s.inventory_reclass}
@@ -454,6 +462,21 @@ class Books:
         tx.loc[prepaid, "account_type"] = "EXPENSE"
         tx.loc[nonfarm, "account_type"] = "NF EXPENSE"
         return tx.sort_values(by=["account_code", "post_date"])
+
+    def equipment_sales(self, year: int) -> pd.DataFrame:
+        """Money received into equipment accounts in `year`: how a sale shows in the books (a negative entry in the asset's
+        account against cash). One row per account with the proceeds and the dates."""
+        tx = self.farm_cash_transactions(year)
+        prefixes = tuple(self.s.depreciation_prefixes)
+        sel = tx[(tx["account_type"] == "ASSET") & tx["account_code"].astype(str).str.startswith(prefixes) & (tx["amt"] > 0)]
+        cols = ["account_guid", "Account", "Proceeds", "Last date"]
+        if sel.empty:
+            return pd.DataFrame(columns=cols)
+        g = sel.groupby("account_guid").agg(code=("account_code", "first"), name=("account_name", "first"),
+                                            Proceeds=("amt", "sum"), **{"Last date": ("post_date", "max")}).reset_index()
+        g["Account"] = (g["code"].astype(str) + " " + g["name"].astype(str)).str.strip()
+        g["Proceeds"] = g["Proceeds"].round(2)
+        return g[cols]
 
     # Account types as they appear after farm_cash_transactions' reclassification -> report category
     CATEGORIES = (("ASSET", "Assets"), ("LIABILITY", "Liabilities"), ("INCOME", "Income"),
