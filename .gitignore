@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 tests/*.csv
 *.gnucash
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

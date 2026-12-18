@@ -10,6 +10,8 @@ Methods (per asset):
   straight_line   even write-off over a chosen life, monthly, with optional salvage (book figures)
   building        straight line over 27.5 or 39 years, mid-month convention
   expensed        the whole business-use cost is taken as Section 179 in the year placed in service
+  fully_depreciated  already written off in earlier years: no deductions now or later (the default for
+                  assets brought in from GnuCash; switch the method if the asset is still depreciating)
 Section 179 and bonus (% of what is left after 179) are entered per asset, because the law and your
 elections change. Business use % reduces the cost first.
 
@@ -36,6 +38,7 @@ METHODS = {
     "straight_line": "Straight line (book)",
     "building": "Building, straight line mid-month",
     "expensed": "Expensed (Section 179)",
+    "fully_depreciated": "Already fully depreciated",
 }
 CONVENTIONS = {"half_year": "Half-year", "mid_quarter": "Mid-quarter", "mid_month": "Mid-month (buildings)"}
 MACRS_CLASSES = (3, 5, 7, 10, 15, 20)
@@ -49,7 +52,7 @@ class Asset:
     name: str
     cost: float
     date_in_service: date
-    method: str = "macrs_200"
+    method: str = "fully_depreciated"
     recovery_years: float = 7.0
     convention: str = "half_year"
     business_use_pct: float = 100.0
@@ -90,6 +93,8 @@ def validate(a: Asset) -> list[str]:
         problems.append("Section 179 can't be negative or more than the business-use cost.")
     if not 0 <= a.bonus_pct <= 100:
         problems.append("Bonus percent must be between 0 and 100.")
+    if a.method == "fully_depreciated" and a.section_179 > 0:
+        problems.append("An asset that is already fully depreciated can't also take Section 179.")
     if a.method in ("macrs_200", "macrs_150"):
         if a.recovery_years not in MACRS_CLASSES:
             problems.append(f"MACRS class must be one of {', '.join(map(str, MACRS_CLASSES))} years.")
@@ -175,7 +180,7 @@ def schedule(a: Asset, through_year: int | None = None) -> pd.DataFrame:
     if a.method == "straight_line":
         regular = [(depreciable - a.salvage) * s for s in shares]
 
-    rows, accumulated = [], 0.0
+    rows, accumulated = [], (base if a.method == "fully_depreciated" else 0.0)    # already written off earlier
     for i, year in enumerate(range(start, end + 1)):
         reg = regular[i] if i < len(regular) else 0.0
         if a.disposed_date:
@@ -187,6 +192,8 @@ def schedule(a: Asset, through_year: int | None = None) -> pd.DataFrame:
         sec, bon = (s179 if first else 0.0), (bonus if first else 0.0)
         if a.disposed_date and year > a.disposed_date.year:
             sec = bon = 0.0
+        if a.method == "fully_depreciated":
+            sec = bon = reg = 0.0
         total = sec + bon + reg
         accumulated += total
         rows.append({"Year": year, "Section 179": sec, "Bonus": bon, "Regular": reg, "Total": total,
@@ -262,7 +269,7 @@ def mid_quarter_test(assets: list[Asset], year: int) -> tuple[float, bool]:
     the fourth quarter. Over 40% means every asset placed in service that year must use mid-quarter."""
     total = q4 = 0.0
     for a in assets:
-        if a.date_in_service.year != year or a.method == "building":
+        if a.date_in_service.year != year or a.method in ("building", "fully_depreciated"):
             continue
         basis = business_cost(a) - (business_cost(a) if a.method == "expensed" else min(a.section_179, business_cost(a)))
         total += basis

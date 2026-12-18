@@ -573,13 +573,36 @@ class Books:
             {**params, "year": f"{int(year):04d}"})
         return df.set_index("guid")["balance"].reindex(guids).fillna(0.0)
 
+    def first_transaction_dates(self, guids) -> pd.Series:
+        """Date of the earliest transaction in each account (read-only), indexed by GUID."""
+        guids = [g for g in dict.fromkeys(guids) if g]
+        if not guids:
+            return pd.Series(dtype=object)
+        frag, params = in_clause(guids, "g")
+        df = self.db.df(
+            "SELECT s.account_guid AS guid, MIN(substr(t.post_date, 1, 10)) AS first_date "
+            f"FROM splits s JOIN transactions t ON t.guid = s.tx_guid WHERE s.account_guid IN {frag} GROUP BY s.account_guid",
+            params)
+        dates = pd.to_datetime(df.set_index("guid")["first_date"], errors="coerce").dt.date
+        return dates.reindex(guids)
+
     def depreciable_accounts(self) -> pd.DataFrame:
-        """Accounts the editor offers for linking an asset (codes starting with the configured prefixes)."""
+        """Accounts the editor offers for linking an asset: codes starting with the configured prefixes.
+
+        category is the name of the account's parent (e.g. "Titled Vehicles"); first_date is the date of the
+        account's first transaction, a good guess for when the asset was placed in service.
+        """
         acc = self.accounts()
-        acc = acc[~acc["is_template"] & (acc["placeholder"].astype(str) != "1")] if "placeholder" in acc else acc[~acc["is_template"]]
+        acc = acc[~acc["is_template"]]
+        if "placeholder" in acc:
+            acc = acc[acc["placeholder"].astype(str) != "1"]
         mask = acc["code"].fillna("").astype(str).str.startswith(tuple(self.s.depreciation_prefixes))
-        out = acc[mask].reset_index()[["guid", "code", "name"]]
-        return out.sort_values("code").reset_index(drop=True)
+        acc = acc[mask]
+        names = self.accounts()["name"]
+        out = pd.DataFrame({"guid": acc.index, "code": acc["code"].to_numpy(), "name": acc["name"].to_numpy(),
+                            "category": acc["parent_guid"].map(names).fillna("").to_numpy()})
+        out["first_date"] = self.first_transaction_dates(out["guid"].tolist()).to_numpy()
+        return out.sort_values(["code", "name"]).reset_index(drop=True)
 
     # ---- year-over-year trend per row, and the transactions behind a row
     SUMMARY_KEYS = {"account": ["Code", "Account"], "finpack": ["Type", "Account"]}

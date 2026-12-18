@@ -34,7 +34,7 @@ class Settings:
 
     # Depreciation register (its own small SQLite file; never inside the books)
     depreciation_path: Path | None = None
-    depreciation_prefixes: tuple[str, ...] = ("156", "157")    # account codes the editor offers when linking assets
+    depreciation_prefixes: tuple[str, ...] = ("156", "157", "162")    # account codes the editor offers when linking assets
 
     # Flexible-lease calculator
     lease_rent_codes: tuple[str, ...] = ("424b", "424c")      # cash-rent expense accounts

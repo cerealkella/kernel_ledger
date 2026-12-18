@@ -110,12 +110,16 @@ books, kept out of git). The dashboard still never writes to GnuCash. Only the o
   service, business-use %, method, class or life, convention, Section 179, bonus %, salvage, an optional link to
   a GnuCash account (156x/157x by default), a category, and sale details.
 * **Methods:** MACRS 200% and 150% (3/5/7/10/15/20-year; half-year or mid-quarter), straight line (book, with
-  salvage), buildings (27.5 or 39 years, mid-month), and fully expensed (Section 179). The MACRS rates are
+  salvage), buildings (27.5 or 39 years, mid-month), fully expensed (Section 179), and already fully depreciated. The MACRS rates are
   computed the way the IRS tables are built and are tested against them (the 7-year table can differ by a cent
   in a year because the IRS rounds each year). Bonus is a percentage you enter per asset, because the rate depends on
   the property and the law at the time.
-* **Import from GnuCash** creates one asset per unlinked 156x/157x account with its book balance as the cost; you
-  then set the real date and method.
+* **Import from GnuCash** lists accounts with codes starting 156, 157 or 162 (change `account_prefixes` in the
+  secrets) that are not on the schedule yet. Click one and add it. Each starts as **already fully depreciated**
+  (no deductions, nothing remaining), so adding it changes no report numbers until you switch its method.
+  The editor pre-fills the cost from the account's book balance, the placed-in-service date from the account's
+  first transaction, and the category from its parent account (for example "Titled Vehicles"). All three can be
+  changed before you add it. Past-year deductions are not reconstructed for fully depreciated assets.
 * **Depreciation schedule** report (owner): each asset's deduction, accumulated depreciation and remaining basis for
   the year, totals by category, a forecast with a graph, gains and losses on sales, and **Register vs books**, which
   compares each linked account's balance in GnuCash with the register's cost. It also applies the 40% fourth-quarter test and

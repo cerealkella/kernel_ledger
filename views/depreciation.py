@@ -59,7 +59,7 @@ with register_tab:
 
 # ------------------------------------------------------------ add or edit
 def blank() -> dep.Asset:
-    return dep.Asset(name="", cost=0.0, date_in_service=date.today())
+    return dep.Asset(name="", cost=0.0, date_in_service=date.today())      # method defaults to fully depreciated
 
 
 with edit_tab:
@@ -95,8 +95,8 @@ with edit_tab:
     else:
         recovery, convention = 1.0, "half_year"
     s179 = m2.number_input("Section 179", 0.0, value=float(a.section_179), step=100.0, format="%.2f", key=k + "179",
-                           disabled=method == "expensed", help="Taken in the year placed in service.")
-    bonus = m3.number_input("Bonus %", 0.0, 100.0, float(a.bonus_pct), step=5.0, key=k + "bonus", disabled=method == "expensed",
+                           disabled=method in ("expensed", "fully_depreciated"), help="Taken in the year placed in service.")
+    bonus = m3.number_input("Bonus %", 0.0, 100.0, float(a.bonus_pct), step=5.0, key=k + "bonus", disabled=method in ("expensed", "fully_depreciated"),
                             help="Percent of the cost left after Section 179. Enter the rate that applies to this property.")
     salvage = st.number_input("Salvage value", 0.0, value=float(a.salvage), step=100.0, format="%.2f", key=k + "salv",
                               disabled=method != "straight_line")
@@ -120,8 +120,8 @@ with edit_tab:
     notes = st.text_area("Notes", a.notes, key=k + "notes")
 
     draft = dep.Asset(id=a.id, name=name, cost=cost, date_in_service=in_service, method=method, recovery_years=float(recovery),
-                      convention=convention, business_use_pct=business, section_179=0.0 if method == "expensed" else s179,
-                      bonus_pct=0.0 if method == "expensed" else bonus, salvage=salvage if method == "straight_line" else 0.0,
+                      convention=convention, business_use_pct=business, section_179=0.0 if method in ("expensed", "fully_depreciated") else s179,
+                      bonus_pct=0.0 if method in ("expensed", "fully_depreciated") else bonus, salvage=salvage if method == "straight_line" else 0.0,
                       account_guid=account_guid, account_code=account_code, category=category.strip(),
                       disposed_date=disposed, sale_price=price, notes=notes)
     problems = dep.validate(draft)
@@ -132,6 +132,8 @@ with edit_tab:
         preview = dep.schedule(draft, min(horizon, draft.date_in_service.year + 41))
         preview = preview[preview["Total"] != 0]
         with st.expander("Preview of the schedule", expanded=True):
+            if preview.empty:
+                st.caption("No deductions: this asset is already fully depreciated. Change the method if it is still being depreciated.")
             st.dataframe(preview, hide_index=True, width="stretch",
                          column_config={c: st.column_config.NumberColumn(format="dollar") for c in preview.columns if c != "Year"})
 
@@ -162,23 +164,46 @@ with import_tab:
     else:
         accts = books.depreciable_accounts()
         linked = {x.account_guid for x in assets if x.account_guid}
-        todo = accts[~accts["guid"].isin(linked)]
-        st.write(f"Accounts with codes starting {', '.join(books.s.depreciation_prefixes)} that are not linked to an asset yet.")
+        todo = accts[~accts["guid"].isin(linked)].copy()
+        balances = books.account_balances(todo["guid"].tolist(), date.today().year)
+        todo["balance"] = balances.reindex(todo["guid"]).to_numpy()
+        show_zero = st.checkbox("Include accounts with a zero balance (sold or written off)", value=False)
+        if not show_zero:
+            todo = todo[todo["balance"].abs() > 0.005]
+        st.write(f"Accounts with codes starting {', '.join(books.s.depreciation_prefixes)} that are not on the schedule yet. "
+                 "Click one to add it. New assets start as **already fully depreciated**, so they add no deductions until you change the method.")
         if todo.empty:
-            st.success("Every such account already has an asset.")
+            st.success("Every such account is already on the schedule.")
         else:
-            balances = books.account_balances(todo["guid"].tolist(), date.today().year)
-            todo = todo.assign(Balance=balances.reindex(todo["guid"]).to_numpy())
-            todo = todo[todo["Balance"].abs() > 0.005]
-            shown = todo.rename(columns={"code": "Code", "name": "Account"})[["Code", "Account", "Balance"]]
-            st.dataframe(shown, hide_index=True, width="stretch", column_config={"Balance": st.column_config.NumberColumn(format="dollar")})
-            st.caption("Importing creates one asset per account using today's book balance as its cost. The placed-in-service date is a "
-                       "placeholder: open each one in *Add or edit* and set the real date and method.")
-            if st.button("Import these accounts", disabled=todo.empty, icon=":material/download:"):
-                for r in todo.itertuples():
-                    store.add(dep.Asset(name=r.name, cost=round(float(r.Balance), 2), date_in_service=date.today(), account_guid=r.guid,
-                                        account_code=str(r.code), notes="Imported from GnuCash. Set the date and method."), user["username"])
-                st.rerun()
+            todo = todo.reset_index(drop=True)
+            shown = todo.rename(columns={"code": "Code", "name": "Account", "category": "Category", "first_date": "First transaction",
+                                         "balance": "Balance"})[["Code", "Account", "Category", "First transaction", "Balance"]]
+            event = st.dataframe(shown, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row", key="dep_import_pick",
+                                 column_config={"Balance": st.column_config.NumberColumn(format="dollar")})
+            rows = event.selection.rows if event is not None else []
+            if rows and rows[0] < len(todo):
+                r = todo.iloc[rows[0]]
+                key = f"imp:{r['guid']}:"
+                with st.container(border=True):
+                    st.subheader(f"{r['code']} {r['name']}")
+                    i1, i2 = st.columns(2)
+                    i_cost = i1.number_input("Cost", 0.0, value=round(max(float(r["balance"]), 0.0), 2), step=100.0, format="%.2f", key=key + "cost",
+                                             help="Starts as the account's book balance.")
+                    first = r["first_date"] if isinstance(r["first_date"], date) else date.today()
+                    i_date = i2.date_input("Placed in service", first, key=key + "date",
+                                           help="Starts as the date of the account's first transaction.")
+                    i_cat = st.text_input("Category", str(r["category"]), key=key + "cat", help="Starts as the account's parent account.")
+                    if not isinstance(r["first_date"], date):
+                        st.caption("This account has no transactions yet, so today's date is a placeholder.")
+                    new = dep.Asset(name=str(r["name"]), cost=i_cost, date_in_service=i_date, method="fully_depreciated", convention="half_year",
+                                    account_guid=str(r["guid"]), account_code=str(r["code"]), category=i_cat.strip(),
+                                    notes="Added from GnuCash as already fully depreciated.")
+                    problems = dep.validate(new)
+                    for p in problems:
+                        st.warning(p)
+                    if st.button("Add to schedule", type="primary", disabled=bool(problems), icon=":material/add:", key=key + "add"):
+                        ss["edit_request"] = {"id": store.add(new, user["username"])}
+                        st.rerun()
 
 
 # --------------------------------------------------------------------- log

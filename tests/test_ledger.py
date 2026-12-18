@@ -833,7 +833,7 @@ def test_trend_and_grain_reports_render():
 
 def _asset(**kw):
     from ledger import depreciation as d
-    base = dict(name="Tractor", cost=100000.0, date_in_service=__import__("datetime").date(2025, 5, 10))
+    base = dict(name="Tractor", cost=100000.0, method="macrs_200", date_in_service=__import__("datetime").date(2025, 5, 10))
     base.update(kw)
     return d.Asset(**base)
 
@@ -922,7 +922,7 @@ def test_depreciation_reports_and_book_link():
     reports.load_all()
     store = d.DepreciationStore(tmp / "dep2.sqlite")
     acct = books.depreciable_accounts()
-    assert len(acct) and set(acct.columns) == {"guid", "code", "name"}
+    assert len(acct) and set(acct.columns) == {"guid", "code", "name", "category", "first_date"}
     g, code = acct.iloc[0]["guid"], acct.iloc[0]["code"]
     book = float(books.account_balances([g], 2025).iloc[0])
     store.add(_asset(name="Linked", cost=max(book, 1000.0), account_guid=g, account_code=code), "owner")
@@ -949,6 +949,37 @@ def test_depreciation_reports_and_book_link():
     none = reports.all_reports(role="owner")["depreciation_schedule"].run(year=2025)
     assert "No depreciation register" in next(iter(none.tables.values())).iloc[0, 0]
     assert "depreciation_schedule" not in reports.all_reports(role="staff")
+
+
+def test_gnucash_assets_default_to_fully_depreciated():
+    from datetime import date
+    from ledger import depreciation as d
+    assert "162" in books.s.depreciation_prefixes
+    acct = books.depreciable_accounts()
+    assert acct["code"].str.startswith("162").any() and acct["code"].str.startswith(("156", "157")).any()
+    assert not acct["code"].str.startswith("162").all()
+    # category is the parent account's name; first date is the earliest transaction in the account
+    truck = acct[acct["code"].str.startswith("162")].iloc[0]
+    assert truck["category"] == "Titled Vehicles"
+    names = books.accounts()["name"]
+    assert (acct["category"] == acct["guid"].map(books.accounts()["parent_guid"]).map(names)).all()
+    con = sqlite3.connect(DB)
+    firsts = con.execute("SELECT account_guid, MIN(substr(t.post_date,1,10)) FROM splits s JOIN transactions t ON t.guid=s.tx_guid GROUP BY account_guid").fetchall()
+    con.close()
+    raw = {g: date.fromisoformat(dt) for g, dt in firsts}
+    have = acct.dropna(subset=["first_date"])
+    assert len(have) and all(raw[r.guid] == r.first_date for r in have.itertuples())
+    # a default asset is already written off: no deductions, nothing remaining, no gain basis
+    a = d.Asset(name="Old truck", cost=25000.0, date_in_service=date(2015, 4, 2))
+    assert a.method == "fully_depreciated" and d.validate(a) == []
+    sch = d.schedule(a, 2027)
+    assert (sch["Total"] == 0).all() and (sch["Remaining basis"] == 0).all() and (sch["Accumulated"] == 25000).all()
+    row = d.year_row(a, 2025)
+    assert row["Total"] == 0 and row["Prior"] == 25000 and d.total_for_year([a], 2025) == 0
+    assert d.forecast([a], 2025, 3).empty and d.mid_quarter_test([a], 2015) == (0.0, False)
+    assert d.validate(d.Asset(name="x", cost=1.0, date_in_service=date(2020, 1, 1), section_179=1.0))
+    sold = d.Asset(name="Sold", cost=10000.0, date_in_service=date(2012, 1, 1), disposed_date=date(2025, 8, 1), sale_price=4000.0)
+    assert d.dispositions([sold], 2025).iloc[0]["Gain or loss"] == 4000
 
 
 def test_lease_blank_bonus_when_no_price():
