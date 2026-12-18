@@ -25,8 +25,13 @@ if runtime.configured():          # otherwise this module registers nothing
         return tuple(runtime.business().years())
 
     def _latest_year():
-        years = runtime.business().years()
-        return years[0] if years else None
+        """The current calendar year, so transactions scheduled ahead do not move the default. When the books have no
+        entries for this year yet, the nearest earlier year."""
+        years = runtime.business().years()          # newest first
+        if not years:
+            return None
+        this_year = date.today().year
+        return next((y for y in years if y <= this_year), years[-1])
 
     YEAR = Param("year", "Year", "select", options=_years, default=_latest_year)
 
@@ -99,10 +104,11 @@ if runtime.configured():          # otherwise this module registers nothing
                 cap["gain_loss"] = round(cap["gain_loss"] + unlinked, 2)
                 cap["sold_count"] += n
             taxable = float(amt.get("OIBDA", 0)) + cap["gain_loss"] - cap["total"]
+            after_dep = float(amt.get("OIBDA", 0)) - cap["total"]
             df = pd.concat([df, pd.DataFrame({
-                "Account": ["INCOME FROM ASSETS SOLD", "DEPRECIATION CARRIED OVER", "NEW DEPRECIATION (incl. Section 179)",
-                            "TOTAL DEPRECIATION", "TAXABLE INCOME"],
-                "Amount": [cap["gain_loss"], -cap["carried_over"], -cap["new"], -cap["total"], taxable]})], ignore_index=True)
+                "Account": ["DEPRECIATION CARRIED OVER", "NEW DEPRECIATION (incl. Section 179)", "TOTAL DEPRECIATION",
+                            "OIBDA LESS DEPRECIATION", "INCOME FROM ASSETS SOLD", "TAXABLE INCOME"],
+                "Amount": [-cap["carried_over"], -cap["new"], -cap["total"], after_dep, cap["gain_loss"], taxable]})], ignore_index=True)
             capital = pd.DataFrame({
                 "Item": ["New assets purchased", "Assets sold: sale proceeds", "Less adjusted basis of assets sold",
                          "Income from assets sold (gain or loss)", "Net capital spending (purchases less proceeds)"],
@@ -120,7 +126,7 @@ if runtime.configured():          # otherwise this module registers nothing
                             "Carried over": money(-cap["carried_over"]), "New depreciation": money(-cap["new"]),
                             "Taxable income": money(taxable), "New assets purchased": money(cap["purchased"]),
                             "Assets sold": money(cap["sold"])})
-            notes = ["Taxable income is operating income, plus income from assets sold, less total depreciation. Income from assets sold is the "
+            notes = ["Taxable income is operating income less total depreciation (shown as a subtotal), plus income from assets sold. Income from assets sold is the "
                      "sale proceeds less the asset's adjusted basis (its cost less the depreciation taken), so assets that were fully "
                      "depreciated count at their full sale price. Depreciation comes from your depreciation register: carried over is this year's "
                      "depreciation on assets placed in service in earlier years; new is Section 179, bonus and regular depreciation on assets "

@@ -961,7 +961,9 @@ def test_depreciation_reports_and_book_link():
         assert abs(t["DEPRECIATION CARRIED OVER"] + cap["carried_over"]) < 0.01 and abs(t["NEW DEPRECIATION (incl. Section 179)"] + cap["new"]) < 0.01
         assert abs(t["INCOME FROM ASSETS SOLD"] - cap["gain_loss"]) < 0.01
         assert abs(t["TAXABLE INCOME"] - (t["OIBDA"] + t["INCOME FROM ASSETS SOLD"] + t["TOTAL DEPRECIATION"])) < 0.01 and "Taxable income" in ex.metrics
-        assert list(t.index[:4]) == ["INCOME", "EXPENSE", "OIBDA", "INCOME FROM ASSETS SOLD"] and t.index[-1] == "TAXABLE INCOME"
+        assert list(t.index) == ["INCOME", "EXPENSE", "OIBDA", "DEPRECIATION CARRIED OVER", "NEW DEPRECIATION (incl. Section 179)",
+                                 "TOTAL DEPRECIATION", "OIBDA LESS DEPRECIATION", "INCOME FROM ASSETS SOLD", "TAXABLE INCOME"]
+        assert abs(t["OIBDA LESS DEPRECIATION"] - (t["OIBDA"] + t["TOTAL DEPRECIATION"])) < 0.01
         capital = ex.tables["Capital purchases and sales"].set_index("Item")["Amount"]
         assert abs(capital["New assets purchased"] + cap["purchased"]) < 0.01 and "Difference to review" in capital.index
         assert abs(capital["Assets sold: sale proceeds"] + capital["Less adjusted basis of assets sold"] - capital["Income from assets sold (gain or loss)"]) < 0.01
@@ -1361,3 +1363,18 @@ def test_unmarked_sale_in_books_reaches_taxable_income():
     assert "Counted from the books (register asset not marked sold)" in res.tables["Sales: books against register"]["Check"].tolist()
     assert store.assets()[0].disposed_date is None                                           # the register itself is untouched
     assert books.s.depreciation_prefixes == ("156", "157", "158", "159", "160", "161", "162")
+
+
+def test_default_year_is_the_current_year_not_the_latest_entry():
+    if not _stand_in():
+        return
+    from datetime import date
+    import reports
+    from ledger import runtime
+    reports.load_all()
+    p = reports.all_reports(role="owner")["executive_summary"].params[0]
+    years = runtime.business().years()
+    default = p.default() if callable(p.default) else p.default
+    now = date.today().year
+    assert default == next((y for y in years if y <= now), years[-1])
+    assert default <= now or default == years[-1]      # entries dated ahead never become the default
