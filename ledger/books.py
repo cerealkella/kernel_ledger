@@ -535,6 +535,7 @@ class Books:
         Expenses come back as positive amounts: this is what was spent.
         """
         start, end = period
+        acres = self.crop_acres(start.year, end.year)
         tx = self.farm_cash_transactions(0)
         day = tx["post_date"].dt.date
         tx = tx[(tx["account_type"] == account_type) & (day >= start) & (day <= end)]
@@ -545,6 +546,7 @@ class Books:
             months = [str(m) for m in pd.period_range(start, end, freq="M")]
             return {"by_category": pd.DataFrame([["Total", 0.0, 0.0]], columns=["Category", "Amount", "% of total"]),
                     "by_crop": pd.DataFrame([["Total", 0.0]], columns=["Category", "Total"]),
+                    "per_acre": pd.DataFrame([["Total", np.nan]], columns=["Category", "Total"]), "acres": acres,
                     "monthly": pd.DataFrame({"month": months, "amount": 0.0})}
 
         by_cat = (tx.groupby("finpack_account", as_index=False)["amount"].sum()
@@ -567,7 +569,32 @@ class Books:
         monthly = (tx.assign(month=tx["post_date"].dt.strftime("%Y-%m")).groupby("month")["amount"].sum()
                    .reindex([str(m) for m in months], fill_value=0.0).rename_axis("month").reset_index())
         monthly.columns = ["month", "amount"]
-        return {"by_category": by_cat, "by_crop": crops, "monthly": monthly}
+        return {"by_category": by_cat, "by_crop": crops, "per_acre": self.per_acre(crops, acres), "acres": acres, "monthly": monthly}
+
+    def crop_acres(self, first_year: int, last_year: int) -> pd.DataFrame:
+        """Acres per crop, counted the way the flexible-lease logic counts them (base cash rent entries, per field), added up over
+        the years first_year..last_year. A crop's rented acres are the acres its costs are spread over."""
+        frames = [self.rented_acres(y)[["crop", "acres"]] for y in range(first_year, last_year + 1)]
+        frames = [f for f in frames if not f.empty]
+        if not frames:
+            return pd.DataFrame(columns=["Crop", "Acres"])
+        out = pd.concat(frames).groupby("crop", as_index=False)["acres"].sum().round(2)
+        out = out[out["acres"] > 0].rename(columns={"crop": "Crop", "acres": "Acres"})
+        return out.sort_values("Crop").reset_index(drop=True)
+
+    @staticmethod
+    def per_acre(by_crop: pd.DataFrame, acres: pd.DataFrame) -> pd.DataFrame:
+        """The by-crop table with each crop's column divided by that crop's acres. Costs not tied to one crop (General) and the
+        Total column are divided by all acres. A crop with no acres gets a blank, not a zero."""
+        per = dict(zip(acres["Crop"], acres["Acres"]))
+        every = float(acres["Acres"].sum())
+        out = by_crop.copy()
+        for col in out.columns:
+            if col == "Category":
+                continue
+            divisor = per.get(col, np.nan) if col not in ("General", "Total") else (every if every else np.nan)
+            out[col] = out[col] / divisor if divisor and not pd.isna(divisor) else np.nan
+        return out
 
     def summary(self, groupby: list[str], year=0) -> pd.DataFrame:
         return (self.farm_cash_transactions(year).sort_values("account_code")
@@ -943,6 +970,31 @@ class Books:
                 "Rent Min", "Rent Max", "Revenue %", "Revenue", "Capped Total", "Floored Bonus", "Capped Bonus",
                 "Raw Bonus", "Bonus", "Adjusted Rent", "Theoretical Rent"]
         return out[cols].copy(), [text for _, text in warnings]
+
+    def lease_invoice_plan(self, year: int, bill_date=None, owner: str | None = None, include_credits: bool = False,
+                           include_billed: bool = False):
+        """Plan draft bonus bills for the year's flexible leases (see ledger.lease_invoices). Reads only; returns the plan."""
+        from datetime import date as _date
+        from ledger import lease_invoices as li
+        df, _warnings = self._lease_frame(year)
+        rows = df[["org_name", "operation", "operation_id", "crop", "acres", "base_rent", "bonus"]]
+        inv = self._invoices_with_crop(year)
+        rent = inv["account_code"].isin(self.s.lease_rent_codes) & (inv["inv_type"] == "BILL")
+        base = rent & (inv["quantity_type"] == self.s.lease_base_action)
+        tmpl = inv[base][["org_name", "operation_id", "crop", "inv_guid", "entry_guid", "date_posted"]].rename(columns={"date_posted": "when"})
+        if not tmpl.empty:
+            frag, params = in_clause(tmpl["inv_guid"].unique().tolist(), "g")
+            meta = self.db.df(f"SELECT guid AS inv_guid, owner_guid, billto_guid FROM invoices WHERE guid IN {frag}", params)
+            tmpl = tmpl.merge(meta, on="inv_guid", how="left")
+        else:
+            tmpl["owner_guid"] = tmpl["billto_guid"] = None
+        existing = inv[rent & ~base][["org_name", "operation_id", "crop", "amt"]]
+        ids = set(self.db.df("SELECT id FROM invoices")["id"].dropna().astype(str))
+        icols = self.db.df("PRAGMA table_info(invoices)")["name"].tolist()
+        ecols = self.db.df("PRAGMA table_info(entries)")["name"].tolist()
+        return li.plan(rows, tmpl, existing, ids, icols, ecols, year, bill_date or _date.today(), owner=owner,
+                       include_credits=include_credits, include_billed=include_billed, entry_action=self.s.lease_bonus_action,
+                       base_action=self.s.lease_base_action)
 
     STATEMENT_COLUMNS = ["Owner", "Field", "Crop", "Acres", "Base Rent / Acre", "Base Rent Paid", "Bu/Acre",
                          "Avg Price", "Revenue / Acre", "Revenue Share %", "Rent Min", "Rent Max", "Bonus",

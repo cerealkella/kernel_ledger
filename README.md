@@ -306,3 +306,36 @@ the bill belongs to the vendor or to one of its jobs, when the line is booked to
 tax, in the *Labor deposits* and *IRS deposits by employee* tables. Deposits booked to the old catch-all accounts (510, 511) are still listed,
 each counted once. Lines on an IRS bill that go to any other account (a penalty, say) are listed in a note and not counted. Draft bills,
 bills from other vendors and bills from other years are left out.
+
+### Per-acre tab on the expense and income breakdowns
+
+Both breakdown reports have a **Per acre by crop** tab beside *By crop*, plus an **Acres used** table. Each crop's column is its cost divided by that
+crop's acres, counted exactly as the flexible cash rent counts them (the base-rent entries on the landowner bills, summed over every year the
+period touches). General (costs not tied to one crop) and Total are divided by all acres. A crop with no acres shows a blank. Acres are a full year's,
+so a year-to-date period understates the full-season cost per acre.
+
+### Bonus-rent bills for the flexible leases (a script you run)
+
+The *Flexible lease calculator* report (owner only) lists **Bonus bills to create in GnuCash** and offers a ZIP with a script that creates them.
+The same plan is available from the command line:
+
+    python tools/lease_invoices.py business.gnucash --year 2026 --out lease-bills --date 2026-12-31
+
+* One **draft** (unposted) bill per landowner and field, with one line per crop, numbered `YYYY-BONUS-<field id>-<owner>`.
+* Each bill and line is **copied from that landowner's own base-rent bill** for the field, so the owner, field job, currency, terms, rent
+  account and tax settings are the ones you already use. Only the number, date, description, type and amount change. The bonus line is type
+  `Hours` (set `bonus_entry_type` under `[lease]`), never `Project`, so the reports still count it as bonus and not as base rent.
+* Not billed, and listed with the reason: a bonus that could not be calculated, a zero bonus, a **negative bonus** (a credit; add `--credits` to
+  include it), a field with no base-rent bill to copy, and a field and crop that already has non-base rent on a posted bill this year
+  (`--include-billed` to bill anyway).
+* **Nothing is posted and this app never changes your book.** Close GnuCash, run `apply_lease_invoices.sql` on a COPY of the book
+  (`sqlite3 copy.gnucash < apply_lease_invoices.sql`), open the copy, check the drafts (Business > Vendor > Find Bill), and post them in GnuCash,
+  which then makes the transaction and due date itself. Running the script twice adds nothing. `undo_lease_invoices.sql` removes the drafts, and
+  leaves any bill you have already posted.
+
+### Settings that take effect, and settings that do nothing
+
+Edits to `secrets.toml` now take effect on the next page load, with no server restart. Every optional setting must sit under its own `[table]`
+heading (for example `bonus_entry_type` under `[lease]`). A setting in the wrong table, at the top of the file, or misspelt is ignored by TOML
+without an error, so the flexible-lease and W-2 reports now say "Settings with no effect" and name it. The bonus bill line type
+(`bonus_entry_type`) defaults to `Hours`.

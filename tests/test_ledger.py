@@ -1516,3 +1516,255 @@ def test_deposit_account_and_vendor_helpers():
     dep, other = payroll.irs_deposits(bills, acc, 2025, (r"\birs\b",), ("54",))
     assert dep["amt"].sum() == 40.0 and other.empty           # "Kirsten" is not the IRS, "irs" in any case is
     assert payroll.irs_deposits(bills, acc, 2024, (r"\birs\b",), ("54",))[0].empty
+
+
+def test_breakdown_per_acre_uses_the_lease_acres_for_each_crop():
+    import numpy as np
+    import pandas as pd
+    # the arithmetic, on its own
+    by_crop = pd.DataFrame({"Category": ["Seed", "Total"], "General": [100.0, 100.0], "Corn": [190.0, 190.0], "Soybeans": [40.0, 40.0],
+                            "Wheat": [10.0, 10.0], "Total": [340.0, 340.0]})
+    acres = pd.DataFrame({"Crop": ["Corn", "Soybeans"], "Acres": [190.0, 20.0]})
+    pa = Books.per_acre(by_crop, acres).set_index("Category")
+    assert pa.loc["Seed", "Corn"] == 1.0 and pa.loc["Seed", "Soybeans"] == 2.0           # each crop over its own acres
+    assert pa.loc["Seed", "General"] == 100.0 / 210.0 and pa.loc["Seed", "Total"] == 340.0 / 210.0     # General and Total over all acres
+    assert np.isnan(pa.loc["Seed", "Wheat"])                                                # no acres: blank, never zero or infinity
+    assert by_crop.loc[0, "Corn"] == 190.0                                                   # the input table is untouched
+    # on the book: the divisors are exactly the lease logic's acres
+    from datetime import date
+    parts = books.breakdown("EXPENSE", (date(2025, 1, 1), date(2025, 12, 31)))
+    want = books.rented_acres(2025).groupby("crop")["acres"].sum().round(2)
+    got = parts["acres"].set_index("Crop")["Acres"]
+    assert got.to_dict() == want[want > 0].to_dict() and len(got) > 0
+    crop = got.index[0]
+    cost = parts["by_crop"].set_index("Category").loc["Total", crop]
+    assert abs(parts["per_acre"].set_index("Category").loc["Total", crop] - cost / got[crop]) < 1e-9
+    # a period over two years adds the acres of both years
+    two = books.breakdown("EXPENSE", (date(2024, 6, 1), date(2025, 12, 31)))["acres"].set_index("Crop")["Acres"]
+    one_24 = books.rented_acres(2024).groupby("crop")["acres"].sum()
+    for c, a in two.items():
+        assert abs(a - (want.get(c, 0) + one_24.get(c, 0))) < 0.01
+
+
+def test_breakdown_reports_show_the_per_acre_tab_and_export():
+    if not _stand_in():
+        return
+    from datetime import date, datetime
+    import reports
+    from core import pdf_export
+    reports.load_all()
+    for rid in ("expense_breakdown", "income_breakdown"):
+        r = reports.all_reports(role="owner")[rid].run(period=(date(2025, 1, 1), date(2025, 12, 31)), categories=[])
+        assert list(r.tables)[:4] == ["By category", "By crop", "Per acre by crop", "Acres used"] and "Acres (all crops)" in r.metrics
+        assert list(r.tables["Per acre by crop"]["Category"]) == list(r.tables["By crop"]["Category"])
+        assert r.tables["Acres used"].iloc[-1]["Crop"] == "Total"
+        sec = pdf_export.Section("B", "", {}, datetime.now(), r.metrics, r.tables, r.notes, money_columns=r.money_columns,
+                                 line_charts=r.line_charts, chart_specs=r.chart_specs())
+        assert pdf_export.build_pdf([sec], business="Test Farm")[:4] == b"%PDF"
+    empty = reports.all_reports(role="owner")["expense_breakdown"].run(period=(date(2010, 1, 1), date(2010, 12, 31)), categories=[])
+    assert "Per acre by crop" not in empty.tables             # no acres that year, so no per-acre tab
+
+
+# ------------------------------------------------------------- bonus-rent bills for the flexible leases
+def _run_script(path, sql):
+    con = sqlite3.connect(path)
+    try:
+        con.executescript(sql)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _copy_book(name):
+    """A fresh synthetic book, so edits other tests made to the shared one cannot change what these see."""
+    return make_fixture.build(CSV, tmp / name)
+
+
+def _lease_books(name="lease_fresh.gnucash"):
+    path = _copy_book(name)
+    return Books(GnuCashDB(path, ROOT / "ledger" / "sql"), settings), path
+
+
+def test_lease_bonus_bills_are_planned_from_the_base_rent_bills():
+    from datetime import date
+    fresh, DBX = _lease_books()
+    lp = fresh.lease_invoice_plan(2025, date(2025, 12, 31))
+    bonus = fresh.flexible_lease(2025)[0].set_index("Field")["Bonus"]               # what the calculator says each field earns
+    assert bonus["East 60"] > 0 and bonus["North 80"] > 0 and bonus["South 40"] < 0   # the fixture's three cases
+    assert not lp.problems and len(lp.bills) == 1 and len(lp.lines) == 1
+    line = lp.lines.iloc[0]
+    assert (line["Owner"], line["Field"], line["Crop"], line["Bonus"]) == ("Landowner C", "East 60", "Corn", bonus["East 60"])
+    assert line["Bill number"] == "2025-BONUS-F4-LANDOWNE" and "60.00 ac" in line["Description"]
+    why = lp.skipped.set_index("Field")["Reason"]
+    assert "already on a posted bill" in why["North 80"] and "credit" in why["South 40"]          # 500 of non-base rent; negative bonus
+    both = fresh.lease_invoice_plan(2025, date(2025, 12, 31), include_credits=True, include_billed=True)
+    assert len(both.lines) == 3 and both.skipped.empty and abs(both.lines["Bonus"].sum() - bonus.sum()) < 0.005
+    assert fresh.lease_invoice_plan(2025, date(2025, 12, 31), owner="Landowner A").lines.empty
+    assert fresh.lease_invoice_plan(2026).lines.empty                                             # nothing billed for a year with no leases
+    # the bonus type must differ from the base type, or the acres would double
+    s2 = Settings.from_mapping({"books": {"business_path": str(DBX)}, "lease": {"bonus_entry_type": "Project"}})
+    bad = Books(GnuCashDB(DBX, ROOT / "ledger" / "sql"), s2).lease_invoice_plan(2025)
+    assert bad.problems and "double" in bad.problems[0]
+
+
+def test_lease_bonus_script_creates_unposted_copies_and_undoes_cleanly():
+    from datetime import date
+    from ledger import lease_invoices as li
+    copy = _copy_book("lease_run.gnucash")
+    b2 = Books(GnuCashDB(copy, ROOT / "ledger" / "sql"), settings)
+    lp = b2.lease_invoice_plan(2025, date(2025, 12, 31), include_credits=True, include_billed=True)
+    before = b2.rented_acres(2025).copy()
+    _run_script(copy, li.apply_sql(lp))
+    con = sqlite3.connect(copy)
+    bills = con.execute("SELECT id, date_posted, post_txn, post_lot, owner_guid, billto_guid, owner_type FROM invoices WHERE id LIKE '2025-BONUS-%' ORDER BY id").fetchall()
+    assert len(bills) == len(lp.bills) == 3 and all(b[1] is None and b[2] is None and b[3] is None for b in bills)            # drafts
+    ents = con.execute("SELECT description, action, quantity_num, quantity_denom, b_price_num, b_price_denom, b_acct, bill FROM entries "
+                       "WHERE bill IN (SELECT guid FROM invoices WHERE id LIKE '2025-BONUS-%')").fetchall()
+    want = sorted(round(x, 2) for x in b2.flexible_lease(2025)[0]["Bonus"])
+    assert sorted(round(e[4] / e[5], 2) for e in ents) == want and {e[1] for e in ents} == {"Hours"} and all(e[2] == e[3] == 1 for e in ents)
+    # every bill has the owner, field job and rent account of the base-rent bill it was copied from
+    for ln in lp.lines.itertuples():
+        t_inv = con.execute("SELECT owner_guid, billto_guid FROM invoices WHERE guid = (SELECT bill FROM entries WHERE guid = ?)", (ln.tmpl_entry,)).fetchone()
+        new = con.execute("SELECT owner_guid, billto_guid FROM invoices WHERE guid = ?", (ln.bill_guid,)).fetchone()
+        acct = lambda g: con.execute("SELECT b_acct FROM entries WHERE guid = ?", (g,)).fetchone()[0]
+        assert new == t_inv and acct(ln.entry_guid) == acct(ln.tmpl_entry)
+    n_inv, n_ent = con.execute("SELECT (SELECT COUNT(*) FROM invoices), (SELECT COUNT(*) FROM entries)").fetchone()
+    con.close()
+    # a repeat run adds nothing
+    _run_script(copy, li.apply_sql(lp))
+    assert sqlite3.connect(copy).execute("SELECT (SELECT COUNT(*) FROM invoices), (SELECT COUNT(*) FROM entries)").fetchone() == (n_inv, n_ent)
+    # the reports are unchanged: drafts are not posted and the bonus type is not base rent
+    b3 = Books(GnuCashDB(copy, ROOT / "ledger" / "sql"), settings)
+    assert b3.rented_acres(2025).equals(before)
+    # once a bill is posted, undo leaves it; the others go
+    posted = lp.bills.iloc[0]
+    _run_script(copy, f"UPDATE invoices SET date_posted = '2025-12-31 10:59:00', post_txn = 'abc' WHERE guid = '{posted['bill_guid']}';")
+    _run_script(copy, li.undo_sql(lp))
+    con = sqlite3.connect(copy)
+    assert [r[0] for r in con.execute("SELECT id FROM invoices WHERE id LIKE '2025-BONUS-%'")] == [posted["Bill number"]]
+    assert con.execute("SELECT COUNT(*) FROM entries WHERE bill = ?", (posted["bill_guid"],)).fetchone()[0] == int(posted["Lines"])
+    assert con.execute("SELECT (SELECT COUNT(*) FROM invoices), (SELECT COUNT(*) FROM entries)").fetchone() == (n_inv - 2, n_ent - 2)
+    con.close()
+
+
+def test_lease_bonus_script_is_injection_safe_and_never_drops_anything():
+    from datetime import date
+    from ledger import lease_invoices as li
+    evil = "O'Neil'); DROP TABLE invoices; --\nDROP TABLE entries; --"
+    rows = pd.DataFrame([{"org_name": evil, "operation": evil, "operation_id": "F1", "crop": "Corn'; DROP TABLE jobs; --", "acres": 10.0,
+                          "base_rent": 100.0, "bonus": 55.55}])
+    tmpl = pd.DataFrame([{"org_name": evil, "operation_id": "F1", "crop": rows["crop"][0], "inv_guid": "ti", "entry_guid": "te",
+                          "owner_guid": "o", "billto_guid": "b", "when": pd.Timestamp("2025-04-01")}])
+    icols = ["guid", "id", "date_opened", "date_posted", "notes", "owner_guid", "billing_id", "post_txn", "post_lot", "billto_guid"]
+    ecols = ["guid", "date", "description", "action", "quantity_num", "quantity_denom", "b_acct", "b_price_num", "b_price_denom", "bill", "invoice"]
+    lp = li.plan(rows, tmpl, pd.DataFrame(columns=["org_name", "operation_id", "crop", "amt"]), set(), icols, ecols, 2025, date(2025, 12, 31))
+    assert len(lp.lines) == 1
+    path = tmp / "evil.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript("CREATE TABLE invoices (guid, id, date_opened, date_posted, notes, owner_guid, billing_id, post_txn, post_lot, billto_guid);"
+                      "CREATE TABLE entries (guid, date, description, action, quantity_num, quantity_denom, b_acct, b_price_num, b_price_denom, bill, invoice);"
+                      "CREATE TABLE jobs (guid);"
+                      "INSERT INTO invoices VALUES ('ti','x','2025-04-01',NULL,'','o','',NULL,NULL,'b');"
+                      "INSERT INTO entries VALUES ('te','2025-04-01','base','Project',10,1,'acct',10000,100,'ti',NULL);")
+    con.close()
+    for sql in (li.apply_sql(lp), li.apply_sql(lp), li.undo_sql(lp)):
+        _run_script(path, sql)
+    con = sqlite3.connect(path)
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert tables == {"invoices", "entries", "jobs"} and con.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 1     # apply twice, then undo
+    con.close()
+    # the text of the script carries the odd name only inside quotes or on a single comment line
+    script = li.apply_sql(lp)
+    assert all(line.startswith(("--", "INSERT", "BEGIN", "COMMIT", "SELECT")) or not line for line in script.splitlines())
+
+
+def test_lease_bonus_tool_and_report_attachment():
+    import importlib.util
+    import zipfile as zf
+    from io import BytesIO
+    spec = importlib.util.spec_from_file_location("lease_invoices_tool", ROOT / "tools" / "lease_invoices.py")
+    tool = importlib.util.module_from_spec(spec); spec.loader.exec_module(tool)
+    _, DB = _lease_books("lease_tool.gnucash")
+    out = tmp / "lease_out"
+    assert tool.main([str(DB), "--year", "2025", "--out", str(out), "--date", "2025-12-31"]) == 0
+    assert {"lease_invoices.csv", "lease_invoices_skipped.csv", "apply_lease_invoices.sql", "undo_lease_invoices.sql"} <= {p.name for p in out.iterdir()}
+    assert tool.main([str(DB), "--year", "2025", "--out", str(out)]) == 2                      # will not overwrite
+    assert tool.main([str(DB), "--year", "2025", "--out", str(out), "--force", "--date", "soon"]) == 2
+    assert tool.main([str(DB), "--year", "2026", "--out", str(tmp / "lease_none")]) == 0       # nothing to bill is not an error
+    assert not (tmp / "lease_none" / "apply_lease_invoices.sql").exists()
+    if not _stand_in():
+        return
+    import reports
+    reports.load_all()
+    r = reports.all_reports(role="owner")["flexible_lease"].run(year=2025)         # the stand-in reads its own fixture
+    from ledger import runtime
+    lp = runtime.business().lease_invoice_plan(2025)
+    assert not lp.empty or not lp.skipped.empty
+    assert ("Bonus bills to create in GnuCash" in r.tables) == (not lp.empty) and ("Not billed" in r.tables) == (not lp.skipped.empty)
+    if lp.empty:
+        return
+    assert "Bonus bills to create" in r.metrics
+    z = zf.ZipFile(BytesIO(r.attachments[0].data))
+    assert set(z.namelist()) == {"apply_lease_invoices.sql", "undo_lease_invoices.sql", "lease_invoices.csv", "lease_invoices_skipped.csv"}
+    assert "flexible_lease" not in reports.all_reports(role="staff")                              # owner only
+
+
+def test_bonus_line_type_defaults_to_hours_and_the_setting_overrides_it():
+    from datetime import date
+    from ledger import lease_invoices as li
+    assert Settings.from_mapping({"books": {"business_path": str(DB)}}).lease_bonus_action == "Hours"
+    fresh, path = _lease_books("line_type.gnucash")
+    lp = fresh.lease_invoice_plan(2025, date(2025, 12, 31))
+    assert lp.entry_action == "Hours" and "'Hours'" in li.apply_sql(lp) and "'Material'" not in li.apply_sql(lp)
+    for want in ("Material", "Hours", "Project 2"):
+        s = Settings.from_mapping({"books": {"business_path": str(path)}, "lease": {"bonus_entry_type": want}})
+        b = Books(GnuCashDB(path, ROOT / "ledger" / "sql"), s)
+        assert b.lease_invoice_plan(2025, date(2025, 12, 31)).entry_action == want
+
+
+def test_settings_in_the_wrong_table_are_reported_not_silently_ignored():
+    from ledger.settings import config_warnings
+    ok = {"books": {"business_path": "x"}, "lease": {"bonus_entry_type": "Hours", "rent_codes": ["424b"]},
+          "payroll": {"deposit_vendors": ["irs"]}, "depreciation": {"db_path": "d", "market_depreciation_codes": ["590"]}}
+    assert config_warnings(ok) == ()
+    top = config_warnings({"books": {"business_path": "x"}, "bonus_entry_type": "Hours"})
+    assert len(top) == 1 and "top of secrets.toml" in top[0] and "[lease]" in top[0]
+    wrong = config_warnings({"books": {"business_path": "x"}, "farm": {"bonus_entry_type": "Hours"}})
+    assert len(wrong) == 1 and "under [farm]" in wrong[0] and "belongs under [lease]" in wrong[0]
+    typo = config_warnings({"books": {"business_path": "x"}, "lease": {"bonus_entry_typ": "Hours"}})
+    assert len(typo) == 1 and "bonus_entry_typ" in typo[0]
+    s = Settings.from_mapping({"books": {"business_path": "x"}, "farm": {"bonus_entry_type": "Material"}})
+    assert s.lease_bonus_action == "Hours" and s.config_warnings                                   # ignored, and said so
+    import tomllib
+    example = tomllib.loads((ROOT / ".streamlit" / "secrets.toml.example").read_text())
+    assert config_warnings(example) == ()                                                          # the shipped example is clean
+    assert set(example["discounts"]) == {"Assets", "Liabilities", "Cash", "Grain"}               # nothing stray under a heading it does not belong to
+    # and every optional example, switched on, is valid and every setting in it lands in its own table
+    import re
+    text = (ROOT / ".streamlit" / "secrets.toml.example").read_text()
+    on, optional = [], False
+    for line in text.splitlines():
+        optional = optional or "optional:" in line                                         # the optional blocks start here
+        body = line[1:] if optional and line.startswith("#") else None
+        on.append(body if body is not None and re.match(r"^\s*(\[|\]|\w+\s*=)", body) else line)
+    full = tomllib.loads("\n".join(on))
+    assert config_warnings(full) == () and {"lease", "payroll", "depreciation", "farm"} <= set(full), set(full)
+    s_on = Settings.from_mapping({**full, "books": {"business_path": "x"}})
+    assert s_on.lease_bonus_action == "Hours" and s_on.market_depreciation_codes == ("590",) and s_on.labor_deposit_codes == ("510", "511")
+    assert s_on.depreciation_prefixes == ("156", "157", "158", "159", "160", "161", "162") and s_on.payroll_account_prefixes == ("54",)
+
+
+def test_changing_secrets_takes_effect_without_a_restart():
+    if not _stand_in():
+        return
+    import streamlit as st
+    from ledger import runtime
+    before = runtime.get_settings()
+    assert before.lease_bonus_action == "Hours"
+    st.secrets["lease"] = {"bonus_entry_type": "Material"}
+    try:
+        assert runtime.get_settings().lease_bonus_action == "Material"
+        assert runtime.business().s.lease_bonus_action == "Material"                              # the shared books follow too
+    finally:
+        del st.secrets["lease"]
+    assert runtime.get_settings().lease_bonus_action == "Hours"

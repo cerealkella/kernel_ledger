@@ -16,6 +16,33 @@ _DEFAULT_RECLASS = (
 )
 
 
+# Settings that live in one particular section. A copy placed anywhere else is silently ignored by TOML, so it is reported.
+_HOME = {"bonus_entry_type": "lease", "base_rent_entry_type": "lease", "rent_codes": "lease", "terms_section": "lease",
+         "reserved_keys": "lease", "labor_deposit_codes": "payroll", "deposit_vendors": "payroll",
+         "market_depreciation_codes": "depreciation"}
+_KNOWN = {"lease": {"rent_codes", "base_rent_entry_type", "bonus_entry_type", "terms_section", "reserved_keys"},
+          "payroll": {"labor_deposit_codes", "deposit_vendors", "account_prefixes", "rules"},
+          "depreciation": {"db_path", "account_prefixes", "market_depreciation_codes"}}
+
+
+def config_warnings(cfg: Mapping[str, Any]) -> tuple[str, ...]:
+    """Settings that will have no effect: a known key outside its own [section], or an unknown key inside [lease], [payroll]
+    or [depreciation]. (A setting in the wrong table is easy to do: it is ignored without any error.)"""
+    out = []
+    for name, value in cfg.items():
+        if not isinstance(value, Mapping):
+            if name in _HOME:
+                out.append(f"'{name}' is at the top of secrets.toml, so it is ignored. It belongs under [{_HOME[name]}].")
+            continue
+        for key in value:
+            home = _HOME.get(key)
+            if home and home != name:
+                out.append(f"'{key}' is under [{name}], so it is ignored. It belongs under [{home}].")
+            elif name in _KNOWN and key not in _KNOWN[name] and not home:
+                out.append(f"[{name}] has a setting '{key}' that Kernel Ledger does not use (check the spelling).")
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class Settings:
     business_path: Path
@@ -47,8 +74,10 @@ class Settings:
     payroll_rules: tuple[tuple[str, str], ...] = ()            # empty = ledger.payroll.DEFAULT_RULES; else ordered (category, regex)
 
     # Flexible-lease calculator
+    config_warnings: tuple[str, ...] = ()                       # settings that have no effect (wrong table, misspelt)
     lease_rent_codes: tuple[str, ...] = ("424b", "424c")      # cash-rent expense accounts
     lease_base_action: str = "Project"                         # bill-entry type that marks BASE rent
+    lease_bonus_action: str = "Hours"                       # bill-entry type given to bonus-rent lines (anything but the base type)
     lease_terms_section: str = "Vendor_Details"                # TOML table in the landowner's vendor notes
     lease_reserved_keys: tuple[str, ...] = ("Receive_1099", "Min", "Max")   # keys that are not crop percentages
 
@@ -79,8 +108,10 @@ class Settings:
             deposit_vendors=tuple(str(v) for v in pay.get("deposit_vendors", defaults["deposit_vendors"].default)),
             payroll_account_prefixes=tuple(str(v) for v in pay.get("account_prefixes", defaults["payroll_account_prefixes"].default)),
             payroll_rules=tuple((str(r[0]), str(r[1])) for r in pay.get("rules", ())),
+            config_warnings=config_warnings(cfg),
             lease_rent_codes=tuple(lease.get("rent_codes", defaults["lease_rent_codes"].default)),
             lease_base_action=str(lease.get("base_rent_entry_type", "Project")),
+            lease_bonus_action=str(lease.get("bonus_entry_type", "Hours")),
             lease_terms_section=str(lease.get("terms_section", "Vendor_Details")),
             lease_reserved_keys=tuple(lease.get("reserved_keys", defaults["lease_reserved_keys"].default)),
         )

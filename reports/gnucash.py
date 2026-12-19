@@ -13,6 +13,7 @@ from core import pdf_export
 from core.formatting import money
 from core.site import site
 from ledger import depreciation as dep
+from ledger import lease_invoices as li
 from ledger import payroll
 from ledger import runtime
 from ledger.books import Books
@@ -323,13 +324,23 @@ if runtime.configured():          # otherwise this module registers nothing
             if len(ranked):
                 metrics["Largest category"] = f"{ranked.iloc[0]['Category']} ({money(ranked.iloc[0]['Amount'])})"
             line = monthly.assign(series=verb)
+            acres = parts["acres"]
+            tables = {"By category": by_cat, "By crop": by_crop}
+            if not acres.empty:
+                metrics["Acres (all crops)"] = f"{acres['Acres'].sum():,.2f}"
+                tables["Per acre by crop"] = parts["per_acre"]
+                tables["Acres used"] = pd.concat([acres, pd.DataFrame([{"Crop": "Total", "Acres": round(float(acres["Acres"].sum()), 2)}])],
+                                                 ignore_index=True)
             return ReportResult(
-                tables={"By category": by_cat, "By crop": by_crop}, metrics=metrics,
+                tables=tables, metrics=metrics,
                 chart=ChartSpec("By category", x="Category", y=["Amount"], title=f"{title.split()[0]} by category (largest 12)"),
                 line_charts=[LineChart(f"{title.split()[0]} by month", line, x="month", y="amount",
                                        series="series", x_kind="category")],
                 notes="Cash-basis, from the same transactions as the other cash-basis reports. Crop comes from where "
-                      "each account sits in your chart of accounts; General is anything not tied to a single crop.")
+                      "each account sits in your chart of accounts; General is anything not tied to a single crop. Per acre by crop divides each "
+                      "crop's column by that crop's acres, counted the same way as the flexible cash rent (the base-rent entries on the "
+                      "landowner bills, for each year the period touches); General and Total are divided by all acres. Acres are the full "
+                      "year's, so a part-year period shows less than a full year's cost per acre.")
         return report
 
     _register_breakdown("EXPENSE", "expense_breakdown", "Expense breakdown", "Spent",
@@ -406,7 +417,36 @@ if runtime.configured():          # otherwise this module registers nothing
         if acres:
             metrics["Average adjusted rent / acre"] = money((table["Adjusted Rent"] * table["Acres"]).sum() / acres)
         notes = "\n\n".join(warnings)
-        return ReportResult(tables={"Flexible lease": table}, metrics=metrics, notes=notes,
+        tables = {"Flexible lease": table}
+        attachments = []
+        stray = runtime.get_settings().config_warnings
+        if stray:
+            notes = (notes + "\n\nSettings with no effect: " + " ".join(stray)).strip()
+        try:
+            lp = runtime.business().lease_invoice_plan(year)
+        except Exception as exc:                                                        # never let this extra break the calculator
+            lp, notes = None, (notes + f"\n\nBonus bills could not be planned: {exc}").strip()
+        if lp is not None and lp.problems:
+            notes = (notes + "\n\nBonus bills could not be planned: " + " ".join(lp.problems)).strip()
+        elif lp is not None and not lp.empty:
+            tables["Bonus bills to create in GnuCash"] = lp.lines[["Bill number", "Owner", "Field", "Crop", "Acres", "Bonus", "Description"]].assign(
+                **{"Line type": lp.entry_action})
+            metrics["Bonus bills to create"] = f"{len(lp.bills)} ({money(lp.bills['Total'].sum())})"
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+                bundle.writestr("apply_lease_invoices.sql", li.apply_sql(lp))
+                bundle.writestr("undo_lease_invoices.sql", li.undo_sql(lp))
+                bundle.writestr("lease_invoices.csv", lp.lines.drop(columns=["bill_guid", "entry_guid", "tmpl_entry"]).to_csv(index=False))
+                bundle.writestr("lease_invoices_skipped.csv", lp.skipped.to_csv(index=False))
+            attachments.append(Attachment("Download the SQL script that creates these bonus bills as drafts in GnuCash (ZIP)",
+                                          f"lease-bonus-bills-{year}.zip", buffer.getvalue(), "application/zip"))
+            notes = (notes + "\n\nThe ZIP has a script that creates draft bonus bills in GnuCash, one per landowner and field, copied from "
+                     "the base-rent bill. Nothing is posted and this app never changes your book: close GnuCash, run the script on a COPY of the "
+                     "book, check the drafts there and post them in GnuCash. The bonus lines have the line type "
+                     f"'{lp.entry_action}' (change it with bonus_entry_type under [lease] in secrets.toml). The same plan is available as tools/lease_invoices.py.").strip()
+        if lp is not None and not lp.skipped.empty:
+            tables["Not billed"] = lp.skipped
+        return ReportResult(tables=tables, metrics=metrics, notes=notes, attachments=attachments,
                             chart=ChartSpec("Flexible lease", x="Field", y=["Base Rent", "Adjusted Rent", "Theoretical Rent"],
                                             title="Rent per acre by field: base, per the lease, theoretical"),
                             money_columns=("Base Rent", "Price", "Rent Min", "Rent Max", "Revenue", "Capped Total",
@@ -566,6 +606,9 @@ if runtime.configured():          # otherwise this module registers nothing
             notes.append(f"{len(irs_other)} line(s) on IRS bills ({money(irs_other['amt'].sum())}) are booked to accounts other than an employee "
                          "payroll account, so they are not counted as labor deposits. Examples: "
                          + "; ".join(f"{r.account} {r.description}".strip() for r in irs_other.head(3).itertuples()) + ".")
+        stray = runtime.get_settings().config_warnings
+        if stray:
+            notes.append("Settings with no effect: " + " ".join(stray))
         if d["drafts"]:
             notes.append(f"{d['drafts']} voucher(s) are drafts that were never posted and are not counted.")
         if not d["classification"].empty and (d["classification"]["Category"] == "Unclassified").any():
