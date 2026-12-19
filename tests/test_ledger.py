@@ -1768,3 +1768,92 @@ def test_changing_secrets_takes_effect_without_a_restart():
     finally:
         del st.secrets["lease"]
     assert runtime.get_settings().lease_bonus_action == "Hours"
+
+
+# ------------------------------------------------------------- a field split between two landowners
+def _split_field_book(name, harvest_on_both: bool):
+    """North 80 (F1: Landowner A, 80 ac, 16000 bu) with a second landowner's 20 acres of the same field, set up as a SEPARATE field job
+    with the same name. Optionally the second job also has its own harvest (4000 bu)."""
+    import uuid
+    path = make_fixture.build(CSV, tmp / name)
+    con = sqlite3.connect(path)
+    g = lambda: uuid.uuid4().hex
+    one = lambda sql: con.execute(sql).fetchone()[0]
+    jb, acct, cust = one("SELECT guid FROM jobs WHERE id='JB'"), one("SELECT guid FROM accounts WHERE code='424c'"), one("SELECT owner_guid FROM jobs WHERE id='F1'")
+    inc = one("SELECT guid FROM accounts WHERE code='301c'")
+    job = g()
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (job, "F1b", "North 80", 1, cust))
+    inv = g()
+    con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,billto_guid) VALUES (?,?,?,?,?,?)",
+                (inv, "RBX", "2025-03-01 10:59:00", "2025-03-01 10:59:00", jb, job))
+    con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill,b_taxable,b_taxincluded,b_taxtable,b_paytype)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), "2025-03-01 10:59:00", "Rent", "Project", 20, 1, acct, 15000, 100, inv, 0, 0, None, 1))
+    if harvest_on_both:
+        hv = g()
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,billto_guid) VALUES (?,?,?,?,?,?)",
+                    (hv, "HVX", "2025-10-20 10:59:00", "2025-10-20 10:59:00", job, job))
+        con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), "2025-10-20 10:59:00", "Harvest", "Bushels", 4000, 1, inc, 450, 100, 0, 1, hv, "", "", 0, 0, None))
+    con.commit(); con.close()
+    return Books(GnuCashDB(path, ROOT / "ledger" / "sql"), settings)
+
+
+def test_a_field_split_between_owners_is_one_field_in_production():
+    for both in (True, False):
+        b = _split_field_book(f"split_{both}.gnucash", harvest_on_both=both)
+        p = b.production_by_field(2025)
+        north = p[p["operation"] == "North 80"]
+        assert len(north) == 1, p                                    # one row for the field, not one per job or owner
+        row = north.iloc[0]
+        bushels = 20000.0 if both else 16000.0
+        assert row["acres"] == 100.0 and row["total_bushels"] == bushels and row["bu_per_acre"] == round(bushels / 100, 2)
+        assert not p.duplicated(["crop", "operation"]).any()
+        # the crop totals still add up to the whole book
+        assert abs(p["total_bushels"].sum() - b.production(2025)["total_bushels"].sum()) < 0.01
+        assert abs(p["acres"].sum() - b.rented_acres(2025).query("operation in @p.operation")["acres"].sum()) < 0.01
+    # the older per-job table is what showed the field twice or short of acres
+    old = _split_field_book("split_old.gnucash", True).production(2025)
+    assert len(old[old["operation"] == "North 80"]) == 2
+
+
+def test_acres_and_production_report_merges_a_split_field_and_charts_it_once():
+    if not _stand_in():
+        return
+    import reports
+    from reports.base import chart_frame
+    reports.load_all()
+    r = reports.all_reports(role="owner")["acres_and_production"].run(year=2025)
+    prod = r.tables["Production by field"]
+    assert not prod.duplicated(["Crop", "Field"]).any() and "operation_id" not in prod
+    for spec in r.chart_specs():
+        frame = chart_frame(spec, r.tables)
+        assert frame is not None and not frame[spec.x].duplicated().any()          # one bar per field in every crop's chart
+    assert list(r.tables) == ["Production by field", "Rented acres"]
+
+
+def test_tables_can_be_left_out_of_the_pdf():
+    import shutil
+    import subprocess
+    from datetime import datetime
+    from core import pdf_export
+    from reports.base import ChartSpec
+    tables = {"Production by field": pd.DataFrame({"Crop": ["Corn"], "Field": ["North 80"], "Bu/acre": [160.0]}),
+              "Rented acres": pd.DataFrame({"Crop": ["Corn"], "Field": ["North 80"], "Owner": ["Landowner A"], "Acres": [80.0]})}
+    sec = pdf_export.Section("Acres and production", "", {}, datetime.now(), {"Corn acres": "100.00"}, tables, "",
+                             chart_specs=[ChartSpec("Production by field", x="Field", y=["Bu/acre"], title="Corn yield"),
+                                          ChartSpec("Rented acres", x="Field", y=["Acres"], title="Rented chart")])
+    lean = pdf_export.without_tables(sec, ["Rented acres"])
+    assert list(lean.tables) == ["Production by field"] and [c.table for c in lean.chart_specs] == ["Production by field"]
+    assert list(sec.tables) == ["Production by field", "Rented acres"] and len(sec.chart_specs) == 2         # the original is untouched
+    assert pdf_export.without_tables(sec, []) is sec
+    full, partial = pdf_export.build_pdf([sec], business="Test Farm"), pdf_export.build_pdf([lean], business="Test Farm")
+    only_metrics = pdf_export.build_pdf([pdf_export.without_tables(sec, list(tables))], business="Test Farm")
+    assert partial[:4] == only_metrics[:4] == b"%PDF" and len(partial) < len(full)
+    if shutil.which("pdftotext"):
+        def text(data):
+            f = tmp / "t.pdf"; f.write_bytes(data)
+            return subprocess.run(["pdftotext", "-layout", str(f), "-"], capture_output=True, text=True).stdout
+        a, b = text(full), text(partial)
+        assert "Rented acres" in a and "Landowner A" in a
+        assert "Production by field" in b and "North 80" in b and "Rented acres" not in b and "Landowner A" not in b and "Rented chart" not in b
+        assert "Corn acres" in text(only_metrics)                                                 # the headline numbers stay

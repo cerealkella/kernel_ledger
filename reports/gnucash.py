@@ -364,9 +364,9 @@ if runtime.configured():          # otherwise this module registers nothing
         rented = books.rented_acres(year).rename(columns={
             "crop": "Crop", "operation": "Field", "org_name": "Owner", "acres": "Acres",
             "amt": "Base rent paid", "base_rent": "Base rent per acre"}).drop(columns="operation_id")
-        production = books.production(year).rename(columns={
+        production = books.production_by_field(year).rename(columns={
             "crop": "Crop", "operation": "Field", "total_bushels": "Total bushels",
-            "acres": "Acres", "bu_per_acre": "Bu/acre"}).drop(columns="operation_id")
+            "acres": "Acres", "bu_per_acre": "Bu/acre"})
         crops = sorted(set(rented["Crop"]) | set(production["Crop"]))
         return ReportResult(
             tables={"Production by field": production, "Rented acres": rented},

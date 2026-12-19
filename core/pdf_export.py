@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import io
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any
 from xml.sax.saxutils import escape
@@ -52,6 +52,16 @@ class Section:
 
 
 # ---------------------------------------------------------------- formatting
+
+
+def without_tables(section: "Section", names) -> "Section":
+    """A copy of the section with the named tables, and the charts drawn from them, left out (for a PDF of only some of a report)."""
+    names = set(names)
+    if not names:
+        return section
+    return replace(section, tables={k: v for k, v in section.tables.items() if k not in names},
+                   chart_specs=[c for c in section.chart_specs if getattr(c, "table", None) not in names])
+
 def format_value(v: Any) -> str:
     if v is None:
         return ""

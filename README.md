@@ -339,3 +339,15 @@ Edits to `secrets.toml` now take effect on the next page load, with no server re
 heading (for example `bonus_entry_type` under `[lease]`). A setting in the wrong table, at the top of the file, or misspelt is ignored by TOML
 without an error, so the flexible-lease and W-2 reports now say "Settings with no effect" and name it. The bonus bill line type
 (`bonus_entry_type`) defaults to `Hours`.
+
+### Leaving tables out of the PDF
+
+A report with more than one table shows a **Tables in the PDF** box above the download button. Take a table out (for example *Rented acres* on
+Acres and production) and it, plus any chart drawn from it, is left out of the PDF. Everything stays on the page and in the CSV downloads.
+The report pack uses the same choice. Headline numbers stay in the PDF. Reports with their own PDF layout (landowner statements, grain invoices) ignore the box.
+
+### Acres and production: split fields
+
+*Production by field* now merges by crop and field name, so a field with two landowners (or two job records with the same name) is one row:
+acres and bushels are added first and bushels per acre is worked out from the totals. The flexible lease calculator still pairs production to
+acres by job id, so a field set up as two jobs with harvest posted on only one will show a wrong bu/acre there.

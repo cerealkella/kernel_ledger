@@ -92,6 +92,23 @@ def run_report(report: Report, values: dict) -> None:
                                  "pdf": pdf, "ran_at": ran_at}
 
 
+def sections_for_pdf(rec: dict) -> list:
+    """The report's PDF sections without the tables the person chose to leave out."""
+    leave_out = rec.get("leave_out", ())
+    return [pdf_export.without_tables(sec, leave_out) for sec in rec["sections"]] if leave_out else rec["sections"]
+
+
+def pdf_for(rec: dict) -> bytes:
+    """The report's PDF, rebuilt (once per choice) when tables are left out."""
+    leave_out = tuple(sorted(rec.get("leave_out", ())))
+    if not leave_out:
+        return rec["pdf"]
+    cache = rec.setdefault("pdf_by_choice", {})
+    if leave_out not in cache:
+        cache[leave_out] = pdf_export.build_pdf(sections_for_pdf(rec), business=site()["name"], title=rec["result"].pdf_title)
+    return cache[leave_out]
+
+
 def draw_chart(spec: ChartSpec, tables: dict) -> None:
     df = chart_frame(spec, tables)
     if df is None:
@@ -110,8 +127,15 @@ def show_record(rec: dict) -> None:
     options = "; ".join(f"{k}: {pdf_export.format_param(v)}" for k, v in section.params.items())
     st.caption(f"Run {rec['ran_at']:%b %d, %Y %I:%M %p}" + (f"  |  {options}" if options else ""))
 
+    names = list(result.tables)
+    rec["leave_out"] = ()
+    if len(names) > 1 and not result.pdf_sections:            # a report with its own PDF layout is left as it is
+        keep = st.multiselect("Tables in the PDF", names, default=names, key=f"pdftables:{report.id}:{rec['ran_at']:%H%M%S%f}",
+                              help="Take a table out to leave it, and any chart drawn from it, out of the PDF. "
+                                   "Everything stays on this page. The report pack uses the same choice.")
+        rec["leave_out"] = tuple(n for n in names if n not in keep)
     buttons = st.columns([1, 1, 2] if result.attachments else [1, 3])
-    buttons[0].download_button("Download PDF", rec["pdf"], file_name=f"{slug(report.title)}-{rec['ran_at']:%Y%m%d}.pdf",
+    buttons[0].download_button("Download PDF", pdf_for(rec), file_name=f"{slug(report.title)}-{rec['ran_at']:%Y%m%d}.pdf",
                                mime="application/pdf", type="primary", icon=":material/picture_as_pdf:",
                                key=f"pdf:{report.id}")
     for i, extra in enumerate(result.attachments):
@@ -128,8 +152,6 @@ def show_record(rec: dict) -> None:
     for line in result.line_charts:
         st.markdown(f"**{line.title}**")
         st.line_chart(line.data, x=line.x, y=line.y, color=line.series)
-
-    names = list(result.tables)
 
     def column_settings(df: pd.DataFrame) -> dict:
         dollars = set(money_columns(df, result.money_columns))
@@ -256,10 +278,10 @@ with pack_tab:
         )
         title = st.text_input("Pack title", value="Financial report pack")
 
-        signature = (tuple(selected), title, tuple(done[r]["ran_at"] for r in selected))
+        signature = (tuple(selected), title, tuple(done[r]["ran_at"] for r in selected), tuple(done[r].get("leave_out", ()) for r in selected))
         if st.button("Build PDF", disabled=not selected, type="primary", icon=":material/picture_as_pdf:"):
             try:
-                pdf = pdf_export.build_pdf([sec for r in selected for sec in done[r]["sections"]],
+                pdf = pdf_export.build_pdf([sec for r in selected for sec in sections_for_pdf(done[r])],
                                            business=site()["name"], title=title)
                 ss["pack"] = {"signature": signature, "pdf": pdf}
             except Exception as exc:

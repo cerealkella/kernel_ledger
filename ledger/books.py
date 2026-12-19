@@ -873,6 +873,17 @@ class Books:
         prod["bu_per_acre"] = (prod["total_bushels"] / prod["acres"].replace(0, np.nan)).round(2)
         return prod
 
+    def production_by_field(self, year: int) -> pd.DataFrame:
+        """Bushels, acres and yield for each field and crop, merged by the field's NAME.
+
+        A field split between two landowners can be set up as two field jobs with the same name (or one job billed by two owners).
+        Either way it is one field: acres and bushels are added up across the jobs and the yield is worked out from the totals,
+        so it never appears twice or has its bushels spread over only some of its acres. Fields with no harvest yet are left out.
+        """
+        fp = self.field_production(year)
+        fp = fp[fp["total_bushels"] > 0]
+        return fp[["crop", "operation", "total_bushels", "acres", "bu_per_acre"]].sort_values(["crop", "operation"]).reset_index(drop=True)
+
     def lease_terms(self, year: int) -> tuple[pd.DataFrame, list[str]]:
         """Flexible-lease terms parsed from the TOML in each landowner's vendor notes.
 
