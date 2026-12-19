@@ -279,3 +279,30 @@ sold, a price that differs, or a register sale with no proceeds in the books.
 A sale is found in the books as money received into an equipment account (156 through 162): cash in, the asset credited. Each one counts as
 income from assets sold even when the register has not been marked sold. If the asset is linked in the register, its adjusted basis is
 used (the register is not changed); if no register asset is linked, the whole amount counts, because there is no basis to subtract.
+
+
+### W-2 wages and withholding (employee vouchers)
+
+The *W-2 wages and withholding* report (owner only) reads the quarterly invoices lodged against each employee (GnuCash employee vouchers).
+It shows, for the year:
+
+* **W-2 totals by employee**: wages, each kind of withholding, total withheld and net pay, with the employee's address.
+* **Withholding by quarter**, **Employee payments** (every payment made on a voucher), and **Vouchers** (wages, withheld, net pay,
+  amount payable, paid, balance and status for each).
+* **Labor deposits**: everything booked to the federal and state deposit accounts (510 and 511 by default), with subtotals, and a comparison
+  with what was withheld.
+* **How voucher lines were read**: the category given to every kind of line, so a wrong rule is easy to see.
+
+Each line is classed by its account code, account name and description (Social Security, Medicare, FICA, federal, state, other deductions,
+wages). A line that matches nothing is shown as *Unclassified*, never dropped. Change the rules under `[payroll] rules` in `secrets.toml`.
+Withholding is shown as a positive amount however it was entered. **Count wages by** chooses the voucher's posting date or the date
+it was paid (a W-2 reports wages in the year they are paid). Draft vouchers are not counted. The older transaction-based version is kept as
+*W-2 wages (journal entries)* for years before you used vouchers.
+
+**Deposits invoiced to the IRS.** Since 2025 federal deposits are vendor bills to the IRS, with lines against each employee's payroll accounts
+(542, 542s, 542m, 545s ...). The report counts every posted bill from a vendor matching `deposit_vendors` (the IRS by default), whether
+the bill belongs to the vendor or to one of its jobs, when the line is booked to an account starting with one of the payroll `account_prefixes`
+(54). It groups them by employee, taken from the `Payroll - Name` account, and splits them into Social Security, Medicare and federal income
+tax, in the *Labor deposits* and *IRS deposits by employee* tables. Deposits booked to the old catch-all accounts (510, 511) are still listed,
+each counted once. Lines on an IRS bill that go to any other account (a penalty, say) are listed in a note and not counted. Draft bills,
+bills from other vendors and bills from other years are left out.

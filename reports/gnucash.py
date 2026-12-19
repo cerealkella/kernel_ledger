@@ -13,6 +13,7 @@ from core import pdf_export
 from core.formatting import money
 from core.site import site
 from ledger import depreciation as dep
+from ledger import payroll
 from ledger import runtime
 from ledger.books import Books
 from ledger.checks import run_checks
@@ -496,9 +497,89 @@ if runtime.configured():          # otherwise this module registers nothing
     def vendors_1099(year):
         return runtime.business().vendors_1099(year)
 
-    @register("W-2 wages and withholding", category="Tax", roles=OWNER, params=[YEAR],
-              description="Wage totals per employee, monthly withholding, and federal labor deposits.")
-    def wages(year):
+    PAY_BASIS = Param("basis", "Count wages by", "select", options=lambda: ("Date posted", "Date paid"), default=lambda: "Date posted")
+
+    @register("W-2 wages and withholding", category="Tax", roles=OWNER, params=[YEAR, PAY_BASIS],
+              description="Employee payments, wages and withholding per employee, and labor deposits, from the quarterly employee vouchers.")
+    def wages(year, basis="Date posted"):
+        books = runtime.business()
+        paid_basis = basis == "Date paid"
+        d = books.payroll(year, "paid" if paid_basis else "posted")
+        if not d["has_vouchers"]:
+            return ReportResult(tables={}, notes="No employee vouchers were found in the books. This report reads invoices lodged against an "
+                                "employee (GnuCash's employee vouchers). Wages entered as plain transactions are in the older report, "
+                                "W-2 wages (journal entries).")
+        totals, dep_ = d["totals"], d["deposits"]
+        tables = {}
+        metrics = {}
+        if not totals.empty:
+            t = totals.iloc[-1]
+            metrics = {"Wages": money(t["Wages"]), "Withheld from employees": money(t["Withheld"]), "Net pay": money(t["Net pay"])}
+            tables["W-2 totals by employee"] = totals
+        if not d["quarters"].empty:
+            tables["Withholding by quarter"] = d["quarters"]
+        pay = d["payments"]
+        if not pay.empty:
+            metrics["Paid to employees"] = money(pay["Amount"].sum())
+            tables["Employee payments"] = pd.concat([pay, pd.DataFrame([{"Date paid": "", "Employee": "Total", "Voucher": "", "Description": "",
+                                                                          "Amount": round(float(pay["Amount"].sum()), 2)}])], ignore_index=True)
+        v = d["vouchers"]
+        if not v.empty:
+            unpaid = float(v.loc[v["Status"] != "Draft (not posted)", "Balance"].sum())
+            metrics["Unpaid on these vouchers"] = money(unpaid)
+            tables["Vouchers"] = v
+        irs, irs_other = d["irs"]
+        if not dep_.empty or not irs.empty:
+            rows = []
+            for (code, name), part in dep_.groupby(["account_code", "account_name"], sort=True):
+                label = f"{code} {name}".strip()
+                for r in part.itertuples():
+                    rows.append({"Account": label, "Date": r.post_date.date(), "Description": r.description or "", "Memo": r.memo or "", "Amount": round(r.amt, 2)})
+                rows.append({"Account": f"Subtotal: {label}", "Date": None, "Description": "", "Memo": "", "Amount": round(float(part["amt"].sum()), 2)})
+            for emp, part in irs.groupby("employee", sort=True):
+                label = f"IRS deposits: {emp}"
+                for r in part.itertuples():
+                    rows.append({"Account": label, "Date": r.date, "Description": f"{r.inv_id} {r.vendor}".strip(),
+                                 "Memo": f"{r.account}" + (f": {r.description}" if r.description else ""), "Amount": round(r.amt, 2)})
+                rows.append({"Account": f"Subtotal: {label}", "Date": None, "Description": "", "Memo": "", "Amount": round(float(part["amt"].sum()), 2)})
+            deposited = round(float(dep_["amt"].sum() + irs["amt"].sum()), 2)
+            rows.append({"Account": "Total labor deposits", "Date": None, "Description": "", "Memo": "", "Amount": deposited})
+            tables["Labor deposits"] = pd.DataFrame(rows)
+            metrics["Labor deposits"] = money(deposited)
+            if not irs.empty:
+                by_emp = payroll.deposits_by_employee(irs)
+                tables["IRS deposits by employee"] = by_emp
+            if not totals.empty:
+                withheld = float(totals.iloc[-1]["Withheld"])
+                tables["Deposits compared with withholding"] = pd.DataFrame({
+                    "Item": ["Withheld from employees (all kinds)", "Labor deposits made", "Deposits less withholding"],
+                    "Amount": [round(withheld, 2), deposited, round(deposited - withheld, 2)]})
+        if not d["classification"].empty:
+            tables["How voucher lines were read"] = d["classification"]
+        notes = [("Wages are counted by the date each payment was made, so a quarter's voucher paid in January counts in January and an unpaid "
+                  "voucher is left out until it is paid." if paid_basis else
+                  "Wages are counted by the date each voucher was posted. Switch 'Count wages by' to Date paid to count them in the year the "
+                  "money was paid, which is how a W-2 is normally reported."),
+                 "Withholding is shown as a positive amount. Net pay is wages less everything withheld. Deposits less withholding is the employer's "
+                 "share of FICA plus any deposit timing; it is not an error by itself."]
+        if not irs_other.empty:
+            notes.append(f"{len(irs_other)} line(s) on IRS bills ({money(irs_other['amt'].sum())}) are booked to accounts other than an employee "
+                         "payroll account, so they are not counted as labor deposits. Examples: "
+                         + "; ".join(f"{r.account} {r.description}".strip() for r in irs_other.head(3).itertuples()) + ".")
+        if d["drafts"]:
+            notes.append(f"{d['drafts']} voucher(s) are drafts that were never posted and are not counted.")
+        if not d["classification"].empty and (d["classification"]["Category"] == "Unclassified").any():
+            notes.append("Some voucher lines did not match any rule (see 'How voucher lines were read', category Unclassified). They are shown "
+                         "separately and left out of net pay. Add rules under [payroll] in secrets.toml, or rename the account or line.")
+        bad = v[(v["Status"] != "Draft (not posted)") & ((v["Payable"] - v["Net pay"]).abs() > 1)] if not v.empty else v
+        if not bad.empty:
+            notes.append(f"{len(bad)} voucher(s) have a posted total that differs from wages less withholding. That usually means a "
+                         "withholding line was entered as a positive amount; check the Payable column against Net pay.")
+        return ReportResult(tables=tables, metrics=metrics, notes=" ".join(notes))
+
+    @register("W-2 wages (journal entries)", category="Tax", roles=OWNER, params=[YEAR],
+              description="The older report: wages entered as plain transactions to the payroll accounts, before employee vouchers were used.")
+    def wages_journal(year):
         return ReportResult(tables=runtime.business().wages(year))
 
     if runtime.get_settings().personal_path:

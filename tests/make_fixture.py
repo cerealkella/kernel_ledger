@@ -31,7 +31,7 @@ CREATE TABLE vendors(guid TEXT, name TEXT, id TEXT, notes TEXT, addr_addr1 TEXT,
 CREATE TABLE jobs(guid TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', active INT NOT NULL DEFAULT 1,
   owner_type INT, owner_guid TEXT);
 CREATE TABLE invoices(guid TEXT, id TEXT, date_opened TEXT, date_posted TEXT, notes TEXT, owner_guid TEXT,
-  billing_id TEXT, post_txn TEXT, post_lot TEXT, billto_guid TEXT);
+  billing_id TEXT, post_txn TEXT, post_lot TEXT, billto_guid TEXT, owner_type INT);
 CREATE TABLE entries(guid TEXT, date TEXT, description TEXT, action TEXT, quantity_num INT, quantity_denom INT,
   i_acct TEXT, i_price_num INT, i_price_denom INT, i_discount_num INT, i_discount_denom INT, invoice TEXT,
   i_disc_how TEXT, i_disc_type TEXT, i_taxable INT, i_taxincluded INT, i_taxtable TEXT,
@@ -151,8 +151,8 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
     con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (job_c, "J2", "Elevator", 1, cust))
     exp_acct = expense[0]
     inv_b, inv_i = g(), g()
-    con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)", (inv_b, "B1", "2025-02-01 10:59:00", "2025-02-02 10:59:00", None, job_v, None, None, None, job_v))
-    con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)", (inv_i, "I1", "2025-03-01 10:59:00", "2025-03-02 10:59:00", None, job_c, None, None, None, job_c))
+    con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,notes,owner_guid,billing_id,post_txn,post_lot,billto_guid) VALUES (?,?,?,?,?,?,?,?,?,?)", (inv_b, "B1", "2025-02-01 10:59:00", "2025-02-02 10:59:00", None, job_v, None, None, None, job_v))
+    con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,notes,owner_guid,billing_id,post_txn,post_lot,billto_guid) VALUES (?,?,?,?,?,?,?,?,?,?)", (inv_i, "I1", "2025-03-01 10:59:00", "2025-03-02 10:59:00", None, job_c, None, None, None, job_c))
     con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill,b_taxable,b_taxincluded,b_taxtable,b_paytype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (g(), "2025-02-02 10:59:00", "Seed", "Bushels", 10, 1, exp_acct, 5000, 100, inv_b, 0, 0, None, 1))
     con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -173,7 +173,7 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
 
     def bill(owner_job, field, entries, year=2025):
         guid = g()
-        con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,notes,owner_guid,billing_id,post_txn,post_lot,billto_guid) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (guid, "RB" + guid[:4], f"{year}-03-01 10:59:00", f"{year}-03-01 10:59:00", None, owner_job, None, None, None, fields[field]))
         for action, qty, price, acct in entries:
             con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill,b_taxable,b_taxincluded,b_taxtable,b_paytype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -181,7 +181,7 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
 
     def harvest(field, acct, bushels, price, year=2025):
         guid = g()
-        con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,notes,owner_guid,billing_id,post_txn,post_lot,billto_guid) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (guid, "HV" + guid[:4], f"{year}-10-20 10:59:00", f"{year}-10-20 10:59:00", None, fields[field], None, None, None, fields[field]))
         con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (g(), f"{year}-10-20 10:59:00", "Harvest", "Bushels", bushels, 1, acct, int(price * 100), 100, 0, 1, guid, "", "", 0, 0, None))
@@ -210,7 +210,7 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
         post_tx = tx(day, f"Contract {cid}", [(ar[0], total), (income[0], -total)])
         lot = g()
         guid = g()
-        con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,notes,owner_guid,billing_id,post_txn,post_lot,billto_guid) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (guid, cid, f"{day} 08:00:00", f"{day} 10:59:00", None, job_c, None, post_tx, lot, job_c))
         con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (g(), f"{day} 10:59:00", "Corn delivered", "Bushels", int(qty * 100), 100, code("133dc"), int(price * 10000), 10000, 0, 1, guid, "", "", 0, 0, None))
@@ -243,6 +243,60 @@ def build(csv_path: str | Path, out_path: str | Path, seed: int = 11, years=(202
         tx(date(2025, 5, 31), "Pat Example", [(acct, 250000), (bank[0], -250000)])
     if labor:
         tx(date(2025, 6, 30), "IRS", [(labor[0], 40000), (bank[0], -40000)])
+        state_dep = acc[acc.code == "511"].guid.tolist()
+        if state_dep:
+            tx(date(2025, 9, 30), "State dept of revenue", [(state_dep[0], 9000), (bank[0], -9000)])
+
+    # Employee vouchers: quarterly invoices lodged against each employee (GnuCash owner type 5)
+    emp_pat = con.execute("SELECT guid FROM employees WHERE id = 'E1'").fetchone()[0]
+    emp_sam = g()
+    con.execute("INSERT INTO employees VALUES (?,?,?,?,?)", (emp_sam, "E2", "Sam Sample", "9 Elm", "Town"))
+    by_code = lambda c: acc[acc.code == c].guid.iloc[0]
+    payable = acc[acc.account_type == "PAYABLE"].guid.iloc[0]
+
+    def voucher(vid, owner, posted, lines, pay=None):
+        inv, lot = g(), (g() if pay else None)
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,post_lot,owner_type) VALUES (?,?,?,?,?,?,5)",
+                    (inv, vid, f"{posted or '2025-01-01'} 10:59:00", f"{posted} 10:59:00" if posted else None, owner, lot))
+        for desc, code, cents in lines:
+            con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?)", (g(), f"{posted or '2025-01-01'} 10:59:00", desc, "Hours", 1, 1, by_code(code), cents, 100, inv))
+        if pay:
+            when, cents = pay
+            t = g()
+            con.execute("INSERT INTO transactions VALUES (?,?,?,?,?,?)", (t, usd, None, f"{when} 10:59:00", f"{when} 12:00:00", f"Payment {vid}"))
+            con.execute("INSERT INTO splits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (g(), t, bank[0], "", None, "n", None, -cents, 100, -cents, 100, None))
+            con.execute("INSERT INTO splits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (g(), t, payable, "", "Payment", "n", None, cents, 100, cents, 100, lot))
+
+    # Federal deposits invoiced to the IRS, booked to each employee's payroll accounts (542 / 542s / 542m, 545s)
+    irs = g()
+    con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (irs, "Internal Revenue Service", "V-IRS", None, "PO Box 1", None, None, None, None))
+    irs_job = g()
+    con.execute("INSERT INTO jobs(guid,id,name,owner_type,owner_guid) VALUES (?,?,?,?,?)", (irs_job, "J-IRS", "Payroll deposits", 4, irs))
+
+    def vendor_bill(vid, owner, owner_type, posted, lines):
+        inv = g()
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,owner_type) VALUES (?,?,?,?,?,?)",
+                    (inv, vid, f"{posted or '2025-01-01'} 10:59:00", f"{posted} 10:59:00" if posted else None, owner, owner_type))
+        for desc, code, cents in lines:
+            con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?)", (g(), f"{posted or '2025-01-01'} 10:59:00", desc, "Hours", 1, 1, by_code(code), cents, 100, inv))
+
+    vendor_bill("IRS-Q1", irs, 4, "2025-04-15", [("Social security", "542s", 37200), ("Medicare", "542m", 8700),
+                                                 ("Income tax", "542", 30000), ("Leslie SS", "545s", 6200)])
+    vendor_bill("IRS-Q2", irs_job, 3, "2025-07-15", [("Social security", "542s", 10000), ("Late penalty", "596", 2500), ("Old style", "510", 7700)])
+    vendor_bill("OTHER-1", vend, 4, "2025-05-01", [("Not a deposit", "542s", 99900)])
+    vendor_bill("IRS-NEXT", irs, 4, "2026-01-15", [("Medicare", "542m", 1000)])
+    vendor_bill("IRS-DRAFT", irs, 4, None, [("Draft", "542s", 500)])
+
+    voucher("Q1-PAT", emp_pat, "2025-03-31", [("Q1 wages", "541", 300000), ("Social security withheld", "545s", -18600),
+            ("Medicare withheld", "545m", -4350), ("Federal withholding", "596", -30000), ("State withholding", "220", -9000),
+            ("Truck allowance", "502", 5000)], pay=("2025-04-05", 243050))
+    voucher("Q4-PAT", emp_pat, "2025-12-31", [("Q4 wages", "541", 300000), ("Social security withheld", "545s", -18600),
+            ("Medicare withheld", "545m", -4350)], pay=("2026-01-10", 277050))
+    voucher("Q2-SAM", emp_sam, "2025-06-30", [("Q2 wages", "542", 100000), ("Social security withheld", "545s", -6200),
+            ("Medicare withheld", "545m", -1450)])
+    voucher("DRAFT-SAM", emp_sam, None, [("Q3 wages", "542", 50000)])
 
     con.commit()
     con.close()

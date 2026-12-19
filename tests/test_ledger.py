@@ -663,7 +663,7 @@ def _problem_books():
     tx("2025-12-31 10:59:00", "DEPRECIATION TEST", [(expense, 55555), (asset, -55555)])
     job, field = q1("SELECT guid FROM jobs WHERE id = 'JA'"), q1("SELECT guid FROM jobs WHERE id = 'F1'")
     unposted = g()
-    con.execute("INSERT INTO invoices VALUES (?,?,?,?,?,?,?,?,?,?)", (unposted, "UNPOSTED1", "2025-04-01 10:59:00", None, None, job, None, None, None, field))
+    con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,notes,owner_guid,billing_id,post_txn,post_lot,billto_guid) VALUES (?,?,?,?,?,?,?,?,?,?)", (unposted, "UNPOSTED1", "2025-04-01 10:59:00", None, None, job, None, None, None, field))
     con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,b_acct,b_price_num,b_price_denom,bill,b_taxable,b_taxincluded,b_taxtable,b_paytype) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), "2025-04-01 10:59:00", "Rent", "Project", 10, 1, expense, 100, 100, unposted, 0, 0, None, 1))
     con.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?,?)", (g(), "No Address Vendor", "VX", "1099", None, None, None, None, None))
@@ -1378,3 +1378,141 @@ def test_default_year_is_the_current_year_not_the_latest_entry():
     now = date.today().year
     assert default == next((y for y in years if y <= now), years[-1])
     assert default <= now or default == years[-1]      # entries dated ahead never become the default
+
+
+# ------------------------------------------------------------- payroll from employee vouchers
+def _lines(rows):
+    import pandas as pd
+    df = pd.DataFrame(rows, columns=["inv_guid", "inv_id", "emp_id", "emp_name", "date_posted", "account_code", "account_name", "description", "amt"])
+    df["date_posted"] = pd.to_datetime(df["date_posted"])
+    df["emp_addr1"] = "1 Main"; df["emp_addr2"] = None
+    return df
+
+
+def test_payroll_rules_classify_lines_and_never_drop_one():
+    from ledger import payroll
+    df = _lines([("v", "V", "E1", "A", "2025-03-31", c, n, d, 1.0) for c, n, d in [
+        ("541", "Payroll - Tom", "Q1 wages"), ("545s", "Social Security", ""), ("545m", "Medicare", ""),
+        ("217", "FICA Payable", "FICA"), ("596", "Federal", "Federal income tax"), ("220", "State WH Payable", ""),
+        ("504", "Employee Benefit", "Health insurance"), ("502", "Labor Expense", "Truck allowance")]])
+    got = payroll.classify(df).set_index("account_code")["category"].to_dict()
+    assert got == {"541": "Wages", "545s": "Social Security", "545m": "Medicare", "217": "FICA (combined)", "596": "Federal withholding",
+                   "220": "State withholding", "504": "Other deductions", "502": "Unclassified"}, got
+    assert len(payroll.classify(df)) == len(df)
+    mine = payroll.classify(df, [("Wages", "truck")])                       # custom rules replace the defaults
+    assert mine[mine["account_code"] == "502"]["category"].iloc[0] == "Wages" and (mine["category"] == "Unclassified").sum() == 7
+
+
+def test_payroll_withholding_is_positive_whichever_way_it_was_entered_and_corrections_net():
+    import pandas as pd
+    from ledger import payroll
+    rows = [("a", "A", "E1", "Pat", "2025-03-31", "541", "Payroll", "wages", 1000.0),
+            ("a", "A", "E1", "Pat", "2025-03-31", "545s", "Social Security", "", -62.0),         # entered negative
+            ("a", "A", "E1", "Pat", "2025-03-31", "545s", "Social Security", "fix", 2.0),          # correction on the same voucher
+            ("b", "B", "E1", "Pat", "2025-06-30", "541", "Payroll", "wages", 1000.0),
+            ("b", "B", "E1", "Pat", "2025-06-30", "545s", "Social Security", "", 62.0)]            # entered positive
+    ev = payroll.events(payroll.classify(_lines(rows)), pd.DataFrame(), "posted")
+    t = payroll.employee_totals(ev, pd.DataFrame({"emp_id": ["E1"], "address": ["1 Main"]}), 2025).iloc[0]
+    assert t["Wages"] == 2000.0 and t["Social Security"] == 60.0 + 62.0 and t["Net pay"] == 2000.0 - 122.0, t.to_dict()
+
+
+def test_employee_voucher_report_posted_and_paid():
+    if not _stand_in():
+        return
+    import reports
+    reports.load_all()
+    R = reports.all_reports(role="owner")
+    assert "wages" not in reports.all_reports(role="staff") and "wages_journal" not in reports.all_reports(role="staff")   # owner only
+    r = R["wages"].run(year=2025, basis="Date posted")
+    t = r.tables["W-2 totals by employee"].set_index("Employee")
+    assert t.loc["Pat Example", "Wages"] == 6000.0 and t.loc["Pat Example", "Social Security"] == 372.0
+    assert t.loc["Pat Example", "Federal withholding"] == 300.0 and t.loc["Pat Example", "State withholding"] == 90.0
+    assert t.loc["Sam Sample", "Wages"] == 1000.0 and t.loc["Total", "Wages"] == 7000.0 and t.loc["Total", "Withheld"] == 925.5
+    assert t.loc["Total", "Net pay"] == t.loc["Total", "Wages"] - t.loc["Total", "Withheld"]
+    assert t.loc["Pat Example", "Unclassified"] == 50.0 and "Unclassified" in r.notes                                  # shown, never hidden
+    assert "DRAFT-SAM" not in r.tables["Vouchers"]["Voucher"].tolist() and "drafts" in r.notes
+    v = r.tables["Vouchers"].set_index("Voucher")
+    assert v.loc["Q2-SAM", "Status"] == "Unpaid" and v.loc["Q2-SAM", "Balance"] == 923.5 and v.loc["Q1-PAT", "Status"] == "Paid"
+    pay = r.tables["Employee payments"]
+    assert pay[pay["Employee"] != "Total"]["Amount"].tolist() == [2430.5]                                               # only 2025 payments
+    dep = r.tables["Labor deposits"].set_index("Account")["Amount"]
+    assert dep["Total labor deposits"] == round(sum(v for k, v in dep.items() if k.startswith("Subtotal")), 2)
+    assert dep["Subtotal: 511 State Labor Deposits"] == 90.0
+    cmp = r.tables["Deposits compared with withholding"].set_index("Item")["Amount"]
+    assert cmp["Deposits less withholding"] == round(cmp["Labor deposits made"] - cmp["Withheld from employees (all kinds)"], 2)
+    assert r.tables["Withholding by quarter"].iloc[:-1]["Quarter"].tolist() == ["Q1", "Q2", "Q4"]
+
+    # by date paid: the Q4 voucher paid in January moves into 2026, and the unpaid Q2 voucher leaves 2025
+    p25 = R["wages"].run(year=2025, basis="Date paid").tables["W-2 totals by employee"].set_index("Employee")
+    assert list(p25.index) == ["Pat Example", "Total"] and p25.loc["Pat Example", "Wages"] == 3000.0
+    p26 = R["wages"].run(year=2026, basis="Date paid").tables["W-2 totals by employee"].set_index("Employee")
+    assert p26.loc["Pat Example", "Wages"] == 3000.0 and p26.loc["Pat Example", "Net pay"] == 2770.5
+    # nothing is lost or counted twice across years
+    assert p25.loc["Total", "Wages"] + p26.loc["Total", "Wages"] == 6000.0
+    assert "Wages" not in R["wages"].run(year=2026, basis="Date posted").metrics            # no vouchers posted in 2026
+
+
+def test_employee_voucher_report_exports_and_old_report_still_runs():
+    if not _stand_in():
+        return
+    from datetime import datetime
+    import reports
+    from core import pdf_export
+    reports.load_all()
+    R = reports.all_reports(role="owner")
+    res = R["wages"].run(year=2025, basis="Date posted")
+    sec = pdf_export.Section("W-2", "", {}, datetime.now(), res.metrics, res.tables, res.notes, money_columns=res.money_columns,
+                             line_charts=res.line_charts, chart_specs=res.chart_specs())
+    assert pdf_export.build_pdf([sec], business="Test Farm")[:4] == b"%PDF"
+    assert "W-2 wage totals" in R["wages_journal"].run(year=2025).tables
+
+
+def test_payroll_reads_the_book_read_only_with_bound_codes():
+    if not _stand_in():
+        return
+    from ledger import runtime
+    b = runtime.business()
+    evil = b.s.__class__(**{**b.s.__dict__, "labor_deposit_codes": ("510'); DROP TABLE accounts; --",)})
+    safe = type(b)(b.db, evil)
+    assert safe.labor_deposits(2025).empty                       # treated as a literal code, matches nothing
+    assert len(b.accounts()) > 100                               # and the book is intact
+
+
+def test_federal_deposits_invoiced_to_the_irs_are_captured_by_employee():
+    """Since 2025 deposits are bills to the IRS booked to each employee's payroll accounts, not to one catch-all account."""
+    if not _stand_in():
+        return
+    import reports
+    reports.load_all()
+    r = reports.all_reports(role="owner")["wages"].run(year=2025, basis="Date posted")
+    by = r.tables["IRS deposits by employee"].set_index("Employee")
+    assert by.loc["Justin Keller", "Social Security"] == 472.0 and by.loc["Justin Keller", "Medicare"] == 87.0
+    assert by.loc["Justin Keller", "Federal income tax / other"] == 300.0 and by.loc["Leslie P. Morin", "Social Security"] == 62.0
+    assert by.loc["Total", "Total deposited"] == 921.0, by          # the direct bill and the job-owned bill both count
+    # left out: non-IRS vendor, draft, other year, a non-payroll line (penalty) and a line to the old 510 account (its own query)
+    lines = r.tables["Labor deposits"]
+    assert not lines["Memo"].str.contains("Not a deposit|Draft|penalty", case=False).any()
+    old = 3937.57 + 90.0
+    assert lines.set_index("Account").loc["Total labor deposits", "Amount"] == round(old + 921.0, 2)
+    assert "other than an employee payroll account" in r.notes and "$25.00" in r.notes
+    assert r.metrics["Labor deposits"] == "$4,948.57"
+    # another year has its own deposits only
+    y26 = reports.all_reports(role="owner")["wages"].run(year=2026, basis="Date posted").tables["IRS deposits by employee"]
+    assert y26.iloc[-1]["Total deposited"] == 10.0
+
+
+def test_deposit_account_and_vendor_helpers():
+    import pandas as pd
+    from ledger import payroll
+    assert payroll.employee_of("Payroll - Justin Keller>Payroll>Labor", "542s Social Security") == "Justin Keller"
+    assert payroll.employee_of("Payroll>Labor", "Payroll - Tom Keller") == "Tom Keller"
+    assert payroll.employee_of("Taxes>Overhead", "Federal") == "(not under an employee account)"
+    assert payroll.deposit_type("542s", "Social Security", "") == "Social Security" and payroll.deposit_type("542m", "Medicare", "") == "Medicare"
+    assert payroll.deposit_type("542", "Payroll - X", "") == "Federal income tax / other"
+    bills = pd.DataFrame({"inv_guid": ["1", "2", "3"], "inv_id": ["a", "b", "c"], "vendor_name": ["IRS", "Kirsten Seeds", "irs"],
+                          "date_posted": pd.to_datetime(["2025-01-01"] * 3), "account_guid": ["g", "g", "g"], "account_code": ["542s"] * 3,
+                          "account_name": ["Social Security"] * 3, "description": [""] * 3, "amt": [10.0, 20.0, 30.0], "notes": [None] * 3})
+    acc = pd.DataFrame({"parent_accounts": ["Payroll - Pat>Payroll"]}, index=["g"])
+    dep, other = payroll.irs_deposits(bills, acc, 2025, (r"\birs\b",), ("54",))
+    assert dep["amt"].sum() == 40.0 and other.empty           # "Kirsten" is not the IRS, "irs" in any case is
+    assert payroll.irs_deposits(bills, acc, 2024, (r"\birs\b",), ("54",))[0].empty

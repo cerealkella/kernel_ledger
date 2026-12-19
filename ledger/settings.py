@@ -39,6 +39,13 @@ class Settings:
     # asset's balance in the books. Tax depreciation comes from the register instead, so these never count as expenses.
     market_depreciation_codes: tuple[str, ...] = ("590",)
 
+    # Payroll from employee vouchers (the quarterly invoices lodged against each employee)
+    labor_deposit_codes: tuple[str, ...] = ("510", "511")      # federal and state labor-deposit accounts
+    # Since 2025 federal deposits are bills from the IRS, with lines against each employee's payroll accounts
+    deposit_vendors: tuple[str, ...] = (r"\birs\b", r"internal revenue")   # vendor-name patterns (case-insensitive)
+    payroll_account_prefixes: tuple[str, ...] = ("54",)                     # employee payroll accounts (542, 545s, ...)
+    payroll_rules: tuple[tuple[str, str], ...] = ()            # empty = ledger.payroll.DEFAULT_RULES; else ordered (category, regex)
+
     # Flexible-lease calculator
     lease_rent_codes: tuple[str, ...] = ("424b", "424c")      # cash-rent expense accounts
     lease_base_action: str = "Project"                         # bill-entry type that marks BASE rent
@@ -51,6 +58,7 @@ class Settings:
         farm = cfg.get("farm", {})
         lease = cfg.get("lease", {})
         dep = cfg.get("depreciation", {})
+        pay = cfg.get("payroll", {})
         defaults = cls.__dataclass_fields__
         return cls(
             business_path=Path(books["business_path"]).expanduser(),
@@ -67,6 +75,10 @@ class Settings:
             depreciation_path=Path(dep["db_path"]).expanduser() if dep.get("db_path") else None,
             depreciation_prefixes=tuple(dep.get("account_prefixes", defaults["depreciation_prefixes"].default)),
             market_depreciation_codes=tuple(str(c) for c in dep.get("market_depreciation_codes", defaults["market_depreciation_codes"].default)),
+            labor_deposit_codes=tuple(str(c) for c in pay.get("labor_deposit_codes", defaults["labor_deposit_codes"].default)),
+            deposit_vendors=tuple(str(v) for v in pay.get("deposit_vendors", defaults["deposit_vendors"].default)),
+            payroll_account_prefixes=tuple(str(v) for v in pay.get("account_prefixes", defaults["payroll_account_prefixes"].default)),
+            payroll_rules=tuple((str(r[0]), str(r[1])) for r in pay.get("rules", ())),
             lease_rent_codes=tuple(lease.get("rent_codes", defaults["lease_rent_codes"].default)),
             lease_base_action=str(lease.get("base_rent_entry_type", "Project")),
             lease_terms_section=str(lease.get("terms_section", "Vendor_Details")),

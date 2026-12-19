@@ -749,6 +749,62 @@ class Books:
         return {"W-2 wage totals": totals, "Monthly withholding": monthly,
                 "Labor deposits": deposits, "Transactions": df}
 
+    # ------------------------------------------------ payroll from employee vouchers
+    def employee_voucher_lines(self) -> pd.DataFrame:
+        """Every line of every employee voucher, classified (wages, each kind of withholding, or unclassified)."""
+        from ledger import payroll
+        df = self.db.df_from_file("employee_vouchers.sql", parse_dates={"date_posted": _ISO, "date_opened": _ISO})
+        df["amt"] = pd.to_numeric(df["amt"], errors="coerce").fillna(0.0)
+        return payroll.classify(df, self.s.payroll_rules or payroll.DEFAULT_RULES)
+
+    def employee_payments_raw(self) -> pd.DataFrame:
+        df = self.db.df_from_file("employee_payments.sql", parse_dates={"post_date": _POST_DATE})
+        df["amt"] = pd.to_numeric(df["amt"], errors="coerce").fillna(0.0)
+        return df
+
+    def labor_deposits(self, year: int) -> pd.DataFrame:
+        frag, params = in_clause(self.s.labor_deposit_codes, "c")
+        query = self.db.sql("labor_deposits.sql").replace("/*CODE_FILTER*/", f"accounts.code IN {frag} AND")
+        df = self.db.df(query, params, parse_dates={"post_date": _POST_DATE})
+        df["amt"] = pd.to_numeric(df["amt"], errors="coerce").fillna(0.0)
+        return df[df["post_date"].dt.year == year].sort_values(["account_code", "post_date"]).reset_index(drop=True)
+
+    def irs_deposits(self, year: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Federal deposits invoiced to the IRS and booked to each employee's payroll accounts, and the other lines on those bills."""
+        from ledger import payroll
+        bills = self.db.df_from_file("vendor_bill_lines.sql", parse_dates={"date_posted": _ISO})
+        bills["amt"] = pd.to_numeric(bills["amt"], errors="coerce").fillna(0.0)
+        return payroll.irs_deposits(bills, self.accounts(), year, self.s.deposit_vendors, self.s.payroll_account_prefixes,
+                                    excluded_codes=self.s.labor_deposit_codes)
+
+    def payroll(self, year: int, basis: str = "posted") -> dict:
+        """Employee payroll for `year` from vouchers. basis is "posted" (voucher date) or "paid" (payment date)."""
+        from ledger import payroll
+        lines = self.employee_voucher_lines()
+        pays = self.employee_payments_raw()
+        ev = payroll.events(lines, pays, basis)
+        addr = (lines.groupby("emp_id").agg(a1=("emp_addr1", "first"), a2=("emp_addr2", "first")).reset_index()
+                if not lines.empty else pd.DataFrame(columns=["emp_id", "a1", "a2"]))
+        addr["address"] = addr[["a1", "a2"]].fillna("").astype(str).agg(", ".join, axis=1).str.strip(", ")
+        totals = payroll.employee_totals(ev, addr[["emp_id", "address"]], year)
+        v = payroll.vouchers(lines, pays)
+        if basis == "paid":
+            ids = set(pays[pays["post_date"].dt.year == year]["inv_guid"]) if not pays.empty else set()
+        else:
+            ids = set(lines[lines["date_posted"].dt.year == year]["inv_guid"]) if not lines.empty else set()
+        shown = v[v["_guid"].isin(ids)].drop(columns="_guid").reset_index(drop=True)
+        pay_year = pays[pays["post_date"].dt.year == year].merge(
+            lines.groupby("inv_guid").agg(Employee=("emp_name", "first")).reset_index(), on="inv_guid", how="left") if not pays.empty else pays
+        payments = (pd.DataFrame({"Date paid": pay_year["post_date"].dt.date, "Employee": pay_year["Employee"].fillna(""),
+                                  "Voucher": pay_year["inv_id"], "Description": pay_year["description"], "Amount": pay_year["amt"].round(2)})
+                    .sort_values(["Date paid", "Employee"]).reset_index(drop=True) if not pays.empty and not pay_year.empty else
+                    pd.DataFrame(columns=["Date paid", "Employee", "Voucher", "Description", "Amount"]))
+        in_year = lines[lines["inv_guid"].isin(ids)] if not lines.empty else lines
+        return {"totals": totals, "quarters": payroll.by_quarter(ev, year), "vouchers": shown, "payments": payments,
+                "classification": payroll.classification_table(in_year), "drafts": int(v["Status"].eq("Draft (not posted)").sum()) if not v.empty else 0,
+                "deposits": self.labor_deposits(year), "has_vouchers": not lines.empty,
+                "irs": self.irs_deposits(year)}
+
     def personal_business_expenses(self, year: int) -> pd.DataFrame:
         df = self.db.df_from_file("personal_business_expenses.sql", parse_dates={"post_date": _POST_DATE})
         df = df.dropna()
