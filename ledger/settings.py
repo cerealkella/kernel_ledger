@@ -58,6 +58,9 @@ class Settings:
     prepaid_prefixes: tuple[str, ...] = ("146", "147")            # treated as expense
     nonfarm_prefix: str = "9"                                     # "NF EXPENSE"
     grain_deduction_names: tuple[str, ...] = ("Basis", "Hedging", "Checkoff", "Marketing", "Storage")
+    harvested_account_names: tuple[str, ...] = ("Harvested",)      # the stock accounts the grain carryover report follows
+    invoice_grain_account_names: tuple[str, ...] = ("Harvested", "Contracted", "Delivered", "Priced")   # besides harvest income, where grain invoice lines can land
+    delivered_account_names: tuple[str, ...] = ("Delivered",)      # grain moved out of Harvested into these accounts counts as delivered
 
     # Depreciation register (its own small SQLite file; never inside the books)
     depreciation_path: Path | None = None
@@ -101,6 +104,9 @@ class Settings:
             prepaid_prefixes=tuple(farm.get("prepaid_prefixes", defaults["prepaid_prefixes"].default)),
             nonfarm_prefix=str(farm.get("nonfarm_prefix", "9")),
             grain_deduction_names=tuple(farm.get("grain_deduction_names", defaults["grain_deduction_names"].default)),
+            harvested_account_names=tuple(farm.get("harvested_account_names", defaults["harvested_account_names"].default)),
+            invoice_grain_account_names=tuple(farm.get("invoice_grain_account_names", defaults["invoice_grain_account_names"].default)),
+            delivered_account_names=tuple(farm.get("delivered_account_names", defaults["delivered_account_names"].default)),
             depreciation_path=Path(dep["db_path"]).expanduser() if dep.get("db_path") else None,
             depreciation_prefixes=tuple(dep.get("account_prefixes", defaults["depreciation_prefixes"].default)),
             market_depreciation_codes=tuple(str(c) for c in dep.get("market_depreciation_codes", defaults["market_depreciation_codes"].default)),

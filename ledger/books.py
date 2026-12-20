@@ -873,6 +873,86 @@ class Books:
         prod["bu_per_acre"] = (prod["total_bushels"] / prod["acres"].replace(0, np.nan)).round(2)
         return prod
 
+    # ------------------------------------------------------------ grain carryover
+    def grain_carryover(self, year: int, years_back: int = 5, tolerance: float = 0.5) -> pd.DataFrame:
+        """What was left in each Harvested (stock) account at the end of each year, and how it came out.
+
+        estimate     bushels in the account at Dec 31 (the yield-monitor figure the harvest entries add up to)
+        zeroing      the entries after year-end, against the harvest income account, that clear what deliveries left behind
+        actual       bushels moved from Harvested into the Delivered account after year-end, up to the day the account was zeroed
+                     (or, if it was not zeroed, up to the day the next harvest started or today)
+        invoiced     bushels on invoice lines in the same window, on the harvest income accounts or the grain accounts (Harvested,
+                     Contracted, Delivered, Priced); an invoice with both kinds of line counts once, as the larger of the two
+        value        the estimate at the bid nearest to Dec 31 (the GnuCash price database), and at the average invoiced price
+        """
+        stock = self.stock(0)
+        stock = stock[~stock["src_name"].isin(self.s.grain_deduction_names)]
+        stock = stock.drop_duplicates("split_guid").sort_values("post_date", kind="stable")
+        stock = stock[stock["account_name"].isin(self.s.harvested_account_names)]      # not the Delivered or Contracted accounts
+        bids = self.commodity_bids(0, how=None)
+        inv = self._invoices_with_crop(0)
+        inv = inv[inv["date_posted"].notna()]
+        acc = self.accounts()
+        on_stock = (inv["account_guid"].map(acc["account_type"]).eq("STOCK")                  # lines on Harvested / Contracted / Delivered
+                    | inv["account_name"].isin(self.s.invoice_grain_account_names))           # and Priced, which is an asset account
+        on_income = inv["account_code"].isin(self.s.harvest_income_codes)
+        inv = inv[on_stock | on_income].assign(_stock=on_stock)
+        harvest_codes = set(self.s.harvest_income_codes)
+        delivered_names = set(self.s.delivered_account_names)
+        today_end = pd.Timestamp.today().normalize()
+        rows = []
+        for (account_guid, crop, commodity), acct in stock.groupby(["account_guid", "crop", "commodity_guid"], dropna=False):
+            gbids = bids[bids["commodity_guid"] == commodity]
+            for y in range(year - years_back + 1, year + 1):
+                year_end = pd.Timestamp(y, 12, 31, 23, 59, 59)
+                balance = acct.loc[acct["post_date"] <= year_end, "qty"].sum()
+                if abs(balance) < tolerance:
+                    continue
+                booked = acct.loc[acct["post_date"] <= year_end, "amt"].sum()
+                running, status, adj, end, delivered = balance, "Still in storage", [], today_end, 0.0
+                for _, r in acct[acct["post_date"] > year_end].iterrows():
+                    from_harvest = r["src_code"] in harvest_codes
+                    if r["qty"] > 0 and from_harvest and running > tolerance:
+                        status, end = "Next harvest started before it was zeroed", r["post_date"]
+                        break
+                    running += r["qty"]
+                    if from_harvest:
+                        adj.append(r)
+                    elif r["src_name"] in delivered_names:
+                        delivered -= r["qty"]                      # bushels moved out of Harvested into Delivered
+                    if abs(running) < tolerance:
+                        status, end = "Zeroed", r["post_date"]
+                        break
+                adjustment = pd.DataFrame(adj)
+                window = inv[(inv["crop"] == crop) & (inv["date_posted"] > year_end) & (inv["date_posted"] < end + pd.Timedelta(days=1))] if crop else inv.iloc[0:0]
+                # An invoice's bushels may sit on the income line, the grain-account lines or both, so per invoice count the side with more bushels
+                per_side = window.groupby(["inv_guid", "_stock"])[["quantity", "amt"]].sum().reset_index()
+                per_invoice = per_side.sort_values("quantity", ascending=False).drop_duplicates("inv_guid")
+                invoiced, invoiced_amt = per_invoice["quantity"].sum(), per_invoice["amt"].sum()
+                avg_price = invoiced_amt / invoiced if invoiced else np.nan
+                actual = delivered
+                bid = np.nan
+                if len(gbids):
+                    nearest = (gbids["date"] - pd.Timestamp(y, 12, 31)).abs().idxmin()
+                    bid = gbids.loc[nearest, "cash"]
+                rows.append({
+                    "crop": crop or "Unassigned", "account": acct["account_name"].iloc[0], "year": y,
+                    "estimate_bu": round(balance, 2), "booked_value": round(booked, 2), "bid": bid,
+                    "estimate_value": round(balance * bid, 2) if bid == bid else np.nan,
+                    "avg_price": round(avg_price, 4) if avg_price == avg_price else np.nan,
+                    "value_at_avg": round(balance * avg_price, 2) if avg_price == avg_price else np.nan,
+                    "actual_bu": round(actual, 2), "invoiced_bu": round(invoiced, 2) if invoiced == invoiced else np.nan,
+                    "adjusted_on": end.date() if status == "Zeroed" else None,
+                    "adjustment_bu": round(adjustment["qty"].sum(), 2) if len(adjustment) else 0.0,
+                    "adjustment_amt": round(adjustment["amt"].sum(), 2) if len(adjustment) else 0.0,
+                    "status": status,
+                })
+        out = pd.DataFrame(rows, columns=["crop", "account", "year", "estimate_bu", "booked_value", "bid", "estimate_value", "avg_price",
+                                          "value_at_avg", "actual_bu", "invoiced_bu", "adjusted_on", "adjustment_bu", "adjustment_amt", "status"])
+        out["difference_bu"] = (out["actual_bu"] - out["estimate_bu"]).round(2)          # delivered minus estimated
+        out["estimate_pct_of_actual"] = (out["estimate_bu"] / out["actual_bu"].replace(0, np.nan) * 100).round(1)
+        return out.sort_values(["crop", "year"]).reset_index(drop=True)
+
     def production_by_field(self, year: int) -> pd.DataFrame:
         """Bushels, acres and yield for each field and crop, merged by the field's NAME.
 

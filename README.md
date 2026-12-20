@@ -351,3 +351,13 @@ The report pack uses the same choice. Headline numbers stay in the PDF. Reports 
 *Production by field* now merges by crop and field name, so a field with two landowners (or two job records with the same name) is one row:
 acres and bushels are added first and bushels per acre is worked out from the totals. The flexible lease calculator still pairs production to
 acres by job id, so a field set up as two jobs with harvest posted on only one will show a wrong bu/acre there.
+
+## Grain carryover (Land and leases)
+
+For each Harvested (stock) account and each year, the report shows what was left at Dec 31 (your yield-monitor estimate), its value at the bid nearest
+Dec 31 from the GnuCash price list (the average invoiced price and the value at it are shown too), the bushels moved from Harvested into the Delivered account after year-end, and the
+zeroing entry against harvest income that cleared the leftover (date, bushels, dollars). "Difference is bushels delivered minus bushels estimated (negative means the estimate was high). "Estimate % of actual" is the estimate divided by the bushels
+delivered; over 100 means the estimate was high. The Adjustment is the estimate error (negative when the estimate was high, positive when it was low).
+Status says Zeroed, Still in storage, or Next harvest started before it was zeroed. "Invoiced after (check)" adds up invoice bushels in
+the same window on the harvest income accounts and the Harvested, Contracted, Delivered and Priced accounts (`invoice_grain_account_names` under `[farm]`); an invoice with both kinds of line counts once, so you can see whether deliveries and invoices agree. A year that ended at zero is not listed. The report follows stock accounts named "Harvested" and counts moves into accounts named "Delivered"; change these with
+`harvested_account_names` and `delivered_account_names` under `[farm]` in secrets.toml. Grain deductions (basis, hedging and so on) are ignored.
