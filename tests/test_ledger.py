@@ -1920,7 +1920,8 @@ def test_grain_carryover_estimate_value_adjustment_and_accuracy():
     near = bids.loc[(bids["date"] - pd.Timestamp(2024, 12, 31)).abs().idxmin(), "cash"]
     assert r["bid"] == near and r["estimate_value"] == round(10000 * near, 2)
     assert r["avg_price"] == 4.0 and r["value_at_avg"] == 40000.0          # every invoice in the story is at $4.00
-    assert not ((df["crop"] == "Corn") & (df["year"] == 2025)).any()   # 2025 ended at zero, nothing carried over
+    r25 = df[(df["crop"] == "Corn") & (df["year"] == 2025)].iloc[0]       # 2025: Harvested is empty, but 9,500 bu sit in Delivered
+    assert r25["estimate_bu"] == 0 and r25["delivered_bal_bu"] == 9500 and r25["total_bu"] == 9500 and r25["status"] == "Nothing left in Harvested"
 
 
 def test_grain_carryover_underestimate_is_zeroed_with_a_positive_entry():
@@ -1941,15 +1942,23 @@ def test_grain_carryover_flags_grain_not_yet_zeroed_or_overlapping_the_next_harv
     assert c["status"] == "Next harvest started before it was zeroed" and c["actual_bu"] == 9500
 
 
-def test_grain_carryover_report_runs_with_charts_and_a_pdf():
+def test_grain_carryover_report_runs_with_charts_a_values_toggle_and_a_pdf():
     if not _stand_in():
         return
     import reports
+    from datetime import datetime
     from core import pdf_export
     reports.load_all()
-    r = reports.all_reports(role="owner")["grain_carryover"].run(year=2025, years_back=5)
-    assert "Grain carryover" in r.tables and {"Crop", "Harvest year", "Estimated bushels", "Estimate % of actual"} <= set(r.tables["Grain carryover"].columns)
-    assert r.money_columns and "Estimated value" in r.money_columns
+    rep = reports.all_reports(role="owner")["grain_carryover"]
+    plain = rep.run(year=2025, years_back=5)
+    assert list(plain.tables) == ["Bushels carried over", "Harvested estimate check"]            # bushels only until the toggle is on
+    assert {"Crop", "In Harvested", "Contracted", "Delivered (payment deferred)", "Priced, unpaid", "Total carried over"} <= set(plain.tables["Bushels carried over"].columns)
+    assert not any("value" in n.lower() or "gain" in n.lower() for n in plain.tables)
+    full = rep.run(year=2025, years_back=5, show_values=True)
+    assert {"Value at the Dec 31 bid", "Gain or loss from waiting"} <= set(full.tables) and "Gain or loss" in full.tables["Gain or loss from waiting"]
+    assert full.money_columns and "Total value" in full.money_columns
+    sec = pdf_export.Section("Grain carryover", "", {}, datetime.now(), full.metrics, full.tables, full.notes, line_charts=full.line_charts, money_columns=full.money_columns)
+    assert pdf_export.build_pdf([sec], business="Test Farm")[:4] == b"%PDF"
 
 
 def test_grain_carryover_invoiced_check_reads_contracted_account_lines_and_never_double_counts():
@@ -1994,3 +2003,75 @@ def test_grain_carryover_reads_priced_account_lines_and_weights_the_average_pric
     r = Books(GnuCashDB(str(path), ROOT / "ledger" / "sql"), settings).grain_carryover(2025, 3).query("crop == 'Corn' and year == 2024").iloc[0]
     assert r["invoiced_bu"] == 10000 and r["avg_price"] == round((6000 * 5 + 4000 * 4) / 10000, 4)      # 4.60, weighted by bushels
     assert r["value_at_avg"] == round(10000 * 4.6, 2)
+
+
+def _edit(book_name, fn):
+    con = sqlite3.connect(str(tmp / book_name))
+    fn(con); con.commit(); con.close()
+    return Books(GnuCashDB(str(tmp / book_name), ROOT / "ledger" / "sql"), settings)
+
+
+def test_grain_carryover_splits_year_end_bushels_and_prices_the_gain_from_waiting():
+    import uuid
+    _carryover_book("carry_buckets.gnucash", zero_it=False, delivered=())      # 10,000 bu in Harvested at the end of 2024, nothing moved yet
+    g = lambda: uuid.uuid4().hex
+
+    def build(con):
+        one = lambda sql: con.execute(sql).fetchone()[0]
+        stock, contracted, dlv, inc = (one(f"SELECT guid FROM accounts WHERE code='{c}'") for c in ("133c", "133cc", "133dc", "301c"))
+        priced, job = one("SELECT guid FROM accounts WHERE code='133pc'"), one("SELECT guid FROM jobs WHERE id='F1'")
+        cur = con.execute("SELECT currency_guid FROM transactions LIMIT 1").fetchone()[0]
+
+        def move(day, bu, a, b):                                         # +bu on a, -bu on b
+            t = g()
+            con.execute("INSERT INTO transactions VALUES (?,?,?,?,?,?)", (t, cur, None, f"{day} 10:59:00", f"{day} 12:00:00", "Grain"))
+            for acct, sign in ((a, 1), (b, -1)):
+                con.execute("INSERT INTO splits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (g(), t, acct, "", None, "n", None, sign * int(bu * 400), 100, sign * int(bu * 100), 100, None))
+        move("2024-12-01", 2000, contracted, stock)                      # 2,000 bu contracted, 1,500 bu delivered, both before Dec 31
+        move("2024-12-10", 1500, dlv, stock)                             # leaves 6,500 bu in Harvested
+        con.execute("DELETE FROM entries WHERE i_acct IN (SELECT guid FROM accounts WHERE code IN ('301c','303b','133c','133cc','133dc','133pc'))")
+        lot = g()
+        inv = g()
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,billto_guid,post_lot) VALUES (?,?,?,?,?,?,?)", (inv, "PR1", "2024-12-15 10:59:00", "2024-12-15 10:59:00", job, job, lot))
+        con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), "2024-12-15 10:59:00", "Corn", "Bushels", 1000, 1, priced, 500, 100, 0, 1, inv, "", "", 0, 0, None))
+        # $2,500 of the $5,000 priced invoice is paid on 2025-01-10, so at Dec 31 all 1,000 bu are still unpaid
+        t = g()
+        con.execute("INSERT INTO transactions VALUES (?,?,?,?,?,?)", (t, cur, None, "2025-01-10 10:59:00", "2025-01-10 12:00:00", "Payment"))
+        con.execute("INSERT INTO splits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (g(), t, priced, "", "Payment", "n", None, -250000, 100, -250000, 100, lot))
+        # after year-end: the priced 1,000 bu sold at $5.00 (invoiced), and 3,000 more sold at $4.00; the rest stays unsold
+        for n, (day, bu, price) in enumerate((("2025-02-01", 1000, 5.00), ("2025-03-01", 3000, 4.00))):
+            i = g()
+            con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,billto_guid) VALUES (?,?,?,?,?,?)", (i, f"S{n}", f"{day} 10:59:00", f"{day} 10:59:00", job, job))
+            con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), f"{day} 10:59:00", "Corn", "Bushels", bu, 1, inc, int(price * 100), 100, 0, 1, i, "", "", 0, 0, None))
+    b = _edit("carry_buckets.gnucash", build)
+    r = b.grain_carryover(2025, 3).query("crop == 'Corn' and year == 2024").iloc[0]
+    assert (r["estimate_bu"], r["contracted_bu"], r["delivered_bal_bu"], r["priced_bu"]) == (6500, 2000, 1500, 1000)
+    assert r["total_bu"] == 11000
+    assert r["bid"] == r["bid"] and r["total_value"] == round(11000 * r["bid"], 2) and r["priced_value"] == round(1000 * r["bid"], 2)
+    # sold before the next harvest: 1,000 @ 5.00 + 3,000 @ 4.00 = 4,000 bu at 4.25 average; the other 7,000 bu are marked at the latest bid
+    assert r["sold_bu"] == 4000 and r["sale_price"] == 4.25 and r["unsold_bu"] == 7000
+    want = round(4000 * (4.25 - r["bid"]) + 7000 * (r["latest_bid"] - r["bid"]), 2)
+    assert abs(r["gain_loss"] - want) < 0.01, (r["gain_loss"], want)
+
+
+def test_grain_carryover_priced_grain_paid_before_year_end_is_not_carried_over():
+    import uuid
+    _carryover_book("carry_paid.gnucash", zero_it=False, delivered=())
+    g = lambda: uuid.uuid4().hex
+
+    def build(con):
+        con.execute("DELETE FROM entries WHERE i_acct IN (SELECT guid FROM accounts WHERE code IN ('133c','133cc','133dc','133pc'))")
+        one = lambda sql: con.execute(sql).fetchone()[0]
+        priced, job = one("SELECT guid FROM accounts WHERE code='133pc'"), one("SELECT guid FROM jobs WHERE id='F1'")
+        cur = con.execute("SELECT currency_guid FROM transactions LIMIT 1").fetchone()[0]
+        lot, inv = g(), g()
+        con.execute("INSERT INTO invoices(guid,id,date_opened,date_posted,owner_guid,billto_guid,post_lot) VALUES (?,?,?,?,?,?,?)", (inv, "PP1", "2024-11-15 10:59:00", "2024-11-15 10:59:00", job, job, lot))
+        con.execute("INSERT INTO entries(guid,date,description,action,quantity_num,quantity_denom,i_acct,i_price_num,i_price_denom,i_discount_num,i_discount_denom,invoice,i_disc_how,i_disc_type,i_taxable,i_taxincluded,i_taxtable)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (g(), "2024-11-15 10:59:00", "Corn", "Bushels", 1000, 1, priced, 500, 100, 0, 1, inv, "", "", 0, 0, None))
+        t = g()                                                           # half paid before year-end
+        con.execute("INSERT INTO transactions VALUES (?,?,?,?,?,?)", (t, cur, None, "2024-12-20 10:59:00", "2024-12-20 12:00:00", "Payment"))
+        con.execute("INSERT INTO splits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (g(), t, priced, "", "Payment", "n", None, -250000, 100, -250000, 100, lot))
+    r = _edit("carry_paid.gnucash", build).grain_carryover(2025, 3).query("crop == 'Corn' and year == 2024").iloc[0]
+    assert r["priced_bu"] == 500.0                                        # the unpaid half of the 1,000 bu

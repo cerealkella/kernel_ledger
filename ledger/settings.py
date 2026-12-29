@@ -60,6 +60,8 @@ class Settings:
     grain_deduction_names: tuple[str, ...] = ("Basis", "Hedging", "Checkoff", "Marketing", "Storage")
     harvested_account_names: tuple[str, ...] = ("Harvested",)      # the stock accounts the grain carryover report follows
     invoice_grain_account_names: tuple[str, ...] = ("Harvested", "Contracted", "Delivered", "Priced")   # besides harvest income, where grain invoice lines can land
+    contracted_account_names: tuple[str, ...] = ("Contracted",)    # stock accounts holding contracted, undelivered bushels
+    priced_account_names: tuple[str, ...] = ("Priced",)           # accounts whose invoice lines are priced grain not yet paid
     delivered_account_names: tuple[str, ...] = ("Delivered",)      # grain moved out of Harvested into these accounts counts as delivered
 
     # Depreciation register (its own small SQLite file; never inside the books)
@@ -106,6 +108,8 @@ class Settings:
             grain_deduction_names=tuple(farm.get("grain_deduction_names", defaults["grain_deduction_names"].default)),
             harvested_account_names=tuple(farm.get("harvested_account_names", defaults["harvested_account_names"].default)),
             invoice_grain_account_names=tuple(farm.get("invoice_grain_account_names", defaults["invoice_grain_account_names"].default)),
+            contracted_account_names=tuple(farm.get("contracted_account_names", defaults["contracted_account_names"].default)),
+            priced_account_names=tuple(farm.get("priced_account_names", defaults["priced_account_names"].default)),
             delivered_account_names=tuple(farm.get("delivered_account_names", defaults["delivered_account_names"].default)),
             depreciation_path=Path(dep["db_path"]).expanduser() if dep.get("db_path") else None,
             depreciation_prefixes=tuple(dep.get("account_prefixes", defaults["depreciation_prefixes"].default)),

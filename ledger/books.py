@@ -874,24 +874,47 @@ class Books:
         return prod
 
     # ------------------------------------------------------------ grain carryover
-    def grain_carryover(self, year: int, years_back: int = 5, tolerance: float = 0.5) -> pd.DataFrame:
-        """What was left in each Harvested (stock) account at the end of each year, and how it came out.
+    def _priced_unpaid_bushels(self, inv_all: pd.DataFrame, crop, year_end: pd.Timestamp) -> float:
+        """Bushels on Priced-account invoice lines posted by `year_end` whose invoice was still (partly) unpaid on that day."""
+        if not crop:
+            return 0.0
+        lines = inv_all[(inv_all["crop"] == crop) & inv_all["account_name"].isin(self.s.priced_account_names)
+                        & (inv_all["date_posted"] <= year_end) & (inv_all["inv_type"] == "INVOICE")]
+        if lines.empty:
+            return 0.0
+        totals = inv_all[inv_all["inv_guid"].isin(lines["inv_guid"])].groupby("inv_guid")["amt"].sum()      # whole invoice, deductions included
+        by_inv = lines.groupby("inv_guid").agg(inv_id=("inv_id", "first"), bushels=("quantity", "sum"))
+        pays = self.db.df_from_file("payments_dated.sql", parse_dates={"post_date": _POST_DATE})
+        paid = (-pays[pays["post_date"] <= year_end].groupby("invoice_id")["payment_amt"].sum()) if len(pays) else pd.Series(dtype=float)
+        by_inv["total"] = totals.reindex(by_inv.index).fillna(0.0)
+        by_inv["paid"] = by_inv["inv_id"].map(paid).fillna(0.0)
+        share_paid = (by_inv["paid"] / by_inv["total"].replace(0, np.nan)).fillna(0.0).clip(0, 1)
+        return float((by_inv["bushels"] * (1 - share_paid)).sum())
 
-        estimate     bushels in the account at Dec 31 (the yield-monitor figure the harvest entries add up to)
-        zeroing      the entries after year-end, against the harvest income account, that clear what deliveries left behind
-        actual       bushels moved from Harvested into the Delivered account after year-end, up to the day the account was zeroed
+    def grain_carryover(self, year: int, years_back: int = 5, tolerance: float = 0.5) -> pd.DataFrame:
+        """Grain carried into each new year, split by where it stands at Dec 31, and how the Harvested estimate came out.
+
+        harvested    balance of the Harvested stock account at Dec 31: the yield-monitor estimate, not yet contracted or delivered
+        contracted   balance of the Contracted stock account at Dec 31
+        delivered    balance of the Delivered stock account at Dec 31 (delivered, with payment deferred)
+        priced       bushels on Priced-account invoice lines posted by Dec 31 and still unpaid on that day (payments are dated)
+        zeroing      the entries after year-end, against the harvest income account, that clear what deliveries left in Harvested
+        actual       bushels moved from Harvested into the Delivered account after year-end, up to the day Harvested was zeroed
                      (or, if it was not zeroed, up to the day the next harvest started or today)
         invoiced     bushels on invoice lines in the same window, on the harvest income accounts or the grain accounts (Harvested,
                      Contracted, Delivered, Priced); an invoice with both kinds of line counts once, as the larger of the two
-        value        the estimate at the bid nearest to Dec 31 (the GnuCash price database), and at the average invoiced price
+        value        every bucket at the bid nearest to Dec 31 (the GnuCash price database)
+        gain_loss    what waiting did: bushels invoiced before the next harvest at their average price, plus anything unsold at the
+                     latest bid, minus the same bushels at the Dec 31 bid
         """
-        stock = self.stock(0)
-        stock = stock[~stock["src_name"].isin(self.s.grain_deduction_names)]
-        stock = stock.drop_duplicates("split_guid").sort_values("post_date", kind="stable")
-        stock = stock[stock["account_name"].isin(self.s.harvested_account_names)]      # not the Delivered or Contracted accounts
+        stock_all = self.stock(0)
+        stock_all = stock_all[~stock_all["src_name"].isin(self.s.grain_deduction_names)]
+        stock_all = stock_all.drop_duplicates("split_guid").sort_values("post_date", kind="stable")
+        stock = stock_all[stock_all["account_name"].isin(self.s.harvested_account_names)]      # the estimate and its zeroing
         bids = self.commodity_bids(0, how=None)
-        inv = self._invoices_with_crop(0)
-        inv = inv[inv["date_posted"].notna()]
+        inv_all = self._invoices_with_crop(0)
+        inv_all = inv_all[inv_all["date_posted"].notna()]
+        inv = inv_all
         acc = self.accounts()
         on_stock = (inv["account_guid"].map(acc["account_type"]).eq("STOCK")                  # lines on Harvested / Contracted / Delivered
                     | inv["account_name"].isin(self.s.invoice_grain_account_names))           # and Priced, which is an asset account
@@ -900,55 +923,95 @@ class Books:
         harvest_codes = set(self.s.harvest_income_codes)
         delivered_names = set(self.s.delivered_account_names)
         today_end = pd.Timestamp.today().normalize()
+
+        def sold(crop, start, end):
+            """Bushels and dollars invoiced in (start, end]; an invoice's bushels may sit on the income line, the grain-account
+            lines or both, so per invoice the side with more bushels is counted."""
+            win = inv[(inv["crop"] == crop) & (inv["date_posted"] > start) & (inv["date_posted"] < end + pd.Timedelta(days=1))] if crop else inv.iloc[0:0]
+            per_side = win.groupby(["inv_guid", "_stock"])[["quantity", "amt"]].sum().reset_index()
+            per_inv = per_side.sort_values("quantity", ascending=False).drop_duplicates("inv_guid")
+            return per_inv["quantity"].sum(), per_inv["amt"].sum()
+
+        def balance_of(names, crop, upto):
+            part = stock_all[stock_all["account_name"].isin(names) & (stock_all["crop"] == crop) & (stock_all["post_date"] <= upto)]
+            return part["qty"].sum()
+
         rows = []
         for (account_guid, crop, commodity), acct in stock.groupby(["account_guid", "crop", "commodity_guid"], dropna=False):
-            gbids = bids[bids["commodity_guid"] == commodity]
+            gbids = bids[bids["commodity_guid"] == commodity].sort_values("date")
+            latest_bid = gbids["cash"].iloc[-1] if len(gbids) else np.nan
             for y in range(year - years_back + 1, year + 1):
                 year_end = pd.Timestamp(y, 12, 31, 23, 59, 59)
                 balance = acct.loc[acct["post_date"] <= year_end, "qty"].sum()
-                if abs(balance) < tolerance:
+                contracted = balance_of(self.s.contracted_account_names, crop, year_end)
+                delivered_bal = balance_of(self.s.delivered_account_names, crop, year_end)
+                priced = self._priced_unpaid_bushels(inv_all, crop, year_end)
+                total = balance + contracted + delivered_bal + priced
+                if max(abs(balance), abs(contracted), abs(delivered_bal), abs(priced)) < tolerance:
                     continue
                 booked = acct.loc[acct["post_date"] <= year_end, "amt"].sum()
                 running, status, adj, end, delivered = balance, "Still in storage", [], today_end, 0.0
+                next_harvest = today_end
+                settled = abs(balance) < tolerance                      # nothing in Harvested to zero (all of it is contracted, delivered or priced)
+                if settled:
+                    status = "Nothing left in Harvested"
                 for _, r in acct[acct["post_date"] > year_end].iterrows():
                     from_harvest = r["src_code"] in harvest_codes
-                    if r["qty"] > 0 and from_harvest and running > tolerance:
-                        status, end = "Next harvest started before it was zeroed", r["post_date"]
+                    if r["qty"] > 0 and from_harvest and (settled or running > tolerance):       # a new harvest is being binned
+                        next_harvest = r["post_date"]
+                        if not settled:
+                            status, end = "Next harvest started before it was zeroed", r["post_date"]
                         break
+                    if settled:
+                        continue
                     running += r["qty"]
                     if from_harvest:
                         adj.append(r)
                     elif r["src_name"] in delivered_names:
                         delivered -= r["qty"]                      # bushels moved out of Harvested into Delivered
                     if abs(running) < tolerance:
-                        status, end = "Zeroed", r["post_date"]
-                        break
+                        status, end, settled = "Zeroed", r["post_date"], True
+                if status == "Nothing left in Harvested":
+                    end = next_harvest
                 adjustment = pd.DataFrame(adj)
-                window = inv[(inv["crop"] == crop) & (inv["date_posted"] > year_end) & (inv["date_posted"] < end + pd.Timedelta(days=1))] if crop else inv.iloc[0:0]
-                # An invoice's bushels may sit on the income line, the grain-account lines or both, so per invoice count the side with more bushels
-                per_side = window.groupby(["inv_guid", "_stock"])[["quantity", "amt"]].sum().reset_index()
-                per_invoice = per_side.sort_values("quantity", ascending=False).drop_duplicates("inv_guid")
-                invoiced, invoiced_amt = per_invoice["quantity"].sum(), per_invoice["amt"].sum()
+                invoiced, invoiced_amt = sold(crop, year_end, end)
                 avg_price = invoiced_amt / invoiced if invoiced else np.nan
-                actual = delivered
+                sale_bu, sale_amt = sold(crop, year_end, next_harvest)           # everything sold before the next harvest began
                 bid = np.nan
                 if len(gbids):
                     nearest = (gbids["date"] - pd.Timestamp(y, 12, 31)).abs().idxmin()
                     bid = gbids.loc[nearest, "cash"]
+                sold_bu = min(max(total, 0.0), sale_bu)
+                sale_price = sale_amt / sale_bu if sale_bu else np.nan
+                unsold = max(total - sold_bu, 0.0)
+                gain = np.nan
+                if bid == bid and (sold_bu == 0 or sale_price == sale_price) and (unsold == 0 or latest_bid == latest_bid):
+                    gain = round((sold_bu * (sale_price - bid) if sold_bu else 0.0) + (unsold * (latest_bid - bid) if unsold else 0.0), 2)
                 rows.append({
                     "crop": crop or "Unassigned", "account": acct["account_name"].iloc[0], "year": y,
-                    "estimate_bu": round(balance, 2), "booked_value": round(booked, 2), "bid": bid,
+                    "estimate_bu": round(balance, 2), "contracted_bu": round(contracted, 2), "delivered_bal_bu": round(delivered_bal, 2),
+                    "priced_bu": round(priced, 2), "total_bu": round(total, 2),
+                    "booked_value": round(booked, 2), "bid": bid,
                     "estimate_value": round(balance * bid, 2) if bid == bid else np.nan,
+                    "contracted_value": round(contracted * bid, 2) if bid == bid else np.nan,
+                    "delivered_bal_value": round(delivered_bal * bid, 2) if bid == bid else np.nan,
+                    "priced_value": round(priced * bid, 2) if bid == bid else np.nan,
+                    "total_value": round(total * bid, 2) if bid == bid else np.nan,
                     "avg_price": round(avg_price, 4) if avg_price == avg_price else np.nan,
                     "value_at_avg": round(balance * avg_price, 2) if avg_price == avg_price else np.nan,
-                    "actual_bu": round(actual, 2), "invoiced_bu": round(invoiced, 2) if invoiced == invoiced else np.nan,
+                    "actual_bu": round(delivered, 2), "invoiced_bu": round(invoiced, 2) if invoiced == invoiced else np.nan,
                     "adjusted_on": end.date() if status == "Zeroed" else None,
                     "adjustment_bu": round(adjustment["qty"].sum(), 2) if len(adjustment) else 0.0,
                     "adjustment_amt": round(adjustment["amt"].sum(), 2) if len(adjustment) else 0.0,
                     "status": status,
+                    "sold_bu": round(sold_bu, 2), "sale_price": round(sale_price, 4) if sale_price == sale_price else np.nan,
+                    "unsold_bu": round(unsold, 2), "latest_bid": latest_bid, "gain_loss": gain,
                 })
-        out = pd.DataFrame(rows, columns=["crop", "account", "year", "estimate_bu", "booked_value", "bid", "estimate_value", "avg_price",
-                                          "value_at_avg", "actual_bu", "invoiced_bu", "adjusted_on", "adjustment_bu", "adjustment_amt", "status"])
+        cols = ["crop", "account", "year", "estimate_bu", "contracted_bu", "delivered_bal_bu", "priced_bu", "total_bu", "booked_value", "bid",
+                "estimate_value", "contracted_value", "delivered_bal_value", "priced_value", "total_value", "avg_price", "value_at_avg",
+                "actual_bu", "invoiced_bu", "adjusted_on", "adjustment_bu", "adjustment_amt", "status",
+                "sold_bu", "sale_price", "unsold_bu", "latest_bid", "gain_loss"]
+        out = pd.DataFrame(rows, columns=cols)
         out["difference_bu"] = (out["actual_bu"] - out["estimate_bu"]).round(2)          # delivered minus estimated
         out["estimate_pct_of_actual"] = (out["estimate_bu"] / out["actual_bu"].replace(0, np.nan) * 100).round(1)
         return out.sort_values(["crop", "year"]).reset_index(drop=True)

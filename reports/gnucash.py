@@ -7,6 +7,7 @@ import zipfile
 from dataclasses import replace
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
 
 from core import pdf_export
@@ -405,52 +406,87 @@ if runtime.configured():          # otherwise this module registers nothing
             notes=f"The totals at the top are for {year}. Years with no rent or harvest for a field are blank.")
 
     @register("Grain carryover", category="Land and leases",
-              description="Grain left in each Harvested account at year-end (the yield-monitor estimate), valued at the nearest bid, "
-                          "the entry that zeroed it, and how close the estimate was to the bushels invoiced afterwards.",
-              params=[YEAR, Param("years_back", "Years in trend", "number", default=5)])
-    def grain_carryover(year, years_back):
+              description="Bushels carried into the next year, split into Harvested, Contracted, Delivered (payment deferred) and Priced but unpaid, "
+                          "how close the Harvested estimate was, and (optionally) their value and what waiting to sell has gained or lost.",
+              params=[YEAR, Param("years_back", "Years in trend", "number", default=5),
+                      Param("show_values", "Show values (bid prices, gain or loss)", "checkbox", default=False)])
+    def grain_carryover(year, years_back, show_values=False):
         years_back = max(1, min(int(years_back), 15))
         raw = runtime.business().grain_carryover(year, years_back)
-        names = {"crop": "Crop", "year": "Harvest year", "estimate_bu": "Estimated bushels", "actual_bu": "Bushels delivered after", "invoiced_bu": "Invoiced after (check)",
-                 "difference_bu": "Difference (bu)", "estimate_pct_of_actual": "Estimate % of actual", "bid": "Bid near year-end",
-                 "estimate_value": "Estimated value", "avg_price": "Avg invoiced price", "value_at_avg": "Value at avg price",
-                 "booked_value": "Booked value", "adjusted_on": "Zeroed on", "adjustment_bu": "Adjustment (bu)",
-                 "adjustment_amt": "Adjustment $", "status": "Status"}
-        money_cols = ("Bid near year-end", "Estimated value", "Avg invoiced price", "Value at avg price", "Booked value", "Adjustment $")
+        carried_cols = {"crop": "Crop", "year": "Year-end", "estimate_bu": "In Harvested", "contracted_bu": "Contracted",
+                        "delivered_bal_bu": "Delivered (payment deferred)", "priced_bu": "Priced, unpaid", "total_bu": "Total carried over"}
+        check_cols = {"crop": "Crop", "year": "Year-end", "estimate_bu": "Estimated bushels", "actual_bu": "Bushels delivered after",
+                      "difference_bu": "Difference (bu)", "estimate_pct_of_actual": "Estimate % of actual", "invoiced_bu": "Invoiced after (check)",
+                      "adjusted_on": "Zeroed on", "adjustment_bu": "Adjustment (bu)", "status": "Status"}
+        money_cols = ("Bid near year-end", "Harvested value", "Contracted value", "Delivered value", "Priced value", "Total value",
+                      "Dec 31 value", "Avg price sold", "Latest bid", "Gain or loss", "Gain or loss per bushel", "Adjustment $", "Avg invoiced price")
         if raw.empty:
-            return ReportResult(tables={"Grain carryover": pd.DataFrame(columns=list(names.values()))}, money_columns=money_cols,
-                                notes="No grain was left in a Harvested (stock) account at year-end in these years.")
-        table = raw.rename(columns=names)[list(names.values())]
+            return ReportResult(tables={"Bushels carried over": pd.DataFrame(columns=list(carried_cols.values()))}, money_columns=money_cols,
+                                notes="No grain was in Harvested, Contracted, Delivered or Priced (unpaid) at year-end in these years.")
+        tables = {"Bushels carried over": raw.rename(columns=carried_cols)[list(carried_cols.values())],
+                  "Harvested estimate check": raw.rename(columns=check_cols)[list(check_cols.values())]}
+        if show_values:
+            v = raw.rename(columns={"crop": "Crop", "year": "Year-end", "bid": "Bid near year-end", "estimate_value": "Harvested value",
+                                    "contracted_value": "Contracted value", "delivered_bal_value": "Delivered value", "priced_value": "Priced value",
+                                    "total_value": "Total value"})
+            tables["Value at the Dec 31 bid"] = v[["Crop", "Year-end", "Bid near year-end", "Harvested value", "Contracted value", "Delivered value",
+                                                  "Priced value", "Total value"]]
+            gl = raw.assign(per_bu=lambda d: (d["gain_loss"] / d["total_bu"].replace(0, np.nan)).round(4)).rename(columns={
+                "crop": "Crop", "year": "Year-end", "total_bu": "Bushels carried over", "total_value": "Dec 31 value", "sold_bu": "Bushels sold before next harvest",
+                "sale_price": "Avg price sold", "unsold_bu": "Bushels not yet sold", "latest_bid": "Latest bid", "gain_loss": "Gain or loss",
+                "per_bu": "Gain or loss per bushel"})
+            tables["Gain or loss from waiting"] = gl[["Crop", "Year-end", "Bushels carried over", "Dec 31 value", "Bushels sold before next harvest", "Avg price sold",
+                                                    "Bushels not yet sold", "Latest bid", "Gain or loss", "Gain or loss per bushel"]]
+            est = raw.rename(columns={"crop": "Crop", "year": "Year-end", "booked_value": "Booked value", "avg_price": "Avg invoiced price",
+                                      "adjustment_amt": "Adjustment $"})
+            tables["Harvested estimate: dollars"] = est[["Crop", "Year-end", "Booked value", "Avg invoiced price", "Adjustment $"]]
         charts = []
         for crop, part in raw.groupby("crop"):
             x = part["year"].astype(str)
-            long = pd.concat([pd.DataFrame({"year": x, "value": part["estimate_bu"], "series": "Estimated in storage"}),
-                              pd.DataFrame({"year": x, "value": part["actual_bu"], "series": "Delivered afterwards"})]).dropna(subset=["value"])
-            charts.append(LineChart(f"{crop}: year-end estimate against bushels delivered afterwards", long, x="year", y="value",
-                                    series="series", x_kind="category", y_is_money=False))
+            kinds = {"In Harvested": "estimate_bu", "Contracted": "contracted_bu", "Delivered": "delivered_bal_bu", "Priced, unpaid": "priced_bu", "Total": "total_bu"}
+            long = pd.concat([pd.DataFrame({"year": x, "value": part[col], "series": name}) for name, col in kinds.items()]).dropna(subset=["value"])
+            charts.append(LineChart(f"{crop}: bushels carried into the next year", long, x="year", y="value", series="series", x_kind="category", y_is_money=False))
+            est = part.dropna(subset=["actual_bu"])
+            est = est[est["estimate_bu"].abs() >= 0.5]
+            if len(est):
+                charts.append(LineChart(f"{crop}: Harvested estimate against bushels delivered afterwards",
+                                        pd.concat([pd.DataFrame({"year": est["year"].astype(str), "value": est["estimate_bu"], "series": "Estimated in Harvested"}),
+                                                   pd.DataFrame({"year": est["year"].astype(str), "value": est["actual_bu"], "series": "Delivered afterwards"})]),
+                                        x="year", y="value", series="series", x_kind="category", y_is_money=False))
             pct = part.dropna(subset=["estimate_pct_of_actual"])
             if len(pct):
                 charts.append(LineChart(f"{crop}: estimate as a percent of actual (100 is exact)",
                                         pd.DataFrame({"year": pct["year"].astype(str), "value": pct["estimate_pct_of_actual"], "series": crop}),
                                         x="year", y="value", series="series", x_kind="category", y_is_money=False))
-        latest = raw[raw["year"] == year]
+            if show_values and part["gain_loss"].notna().any():
+                g = part.dropna(subset=["gain_loss"])
+                charts.append(LineChart(f"{crop}: gain or loss from waiting to sell",
+                                        pd.DataFrame({"year": g["year"].astype(str), "value": g["gain_loss"], "series": crop}),
+                                        x="year", y="value", series="series", x_kind="category", y_is_money=True))
         metrics = {}
-        for _, r in latest.iterrows():
-            metrics[f"{r['crop']} in storage {year}"] = f"{r['estimate_bu']:,.2f} bu"
-            if r["estimate_value"] == r["estimate_value"]:
-                metrics[f"{r['crop']} value at bid"] = money(r["estimate_value"])
+        for _, r in raw[raw["year"] == year].iterrows():
+            metrics[f"{r['crop']} carried into {year + 1}"] = f"{r['total_bu']:,.2f} bu"
+            if show_values:
+                if r["total_value"] == r["total_value"]:
+                    metrics[f"{r['crop']} value at bid"] = money(r["total_value"])
+                if r["gain_loss"] == r["gain_loss"]:
+                    metrics[f"{r['crop']} gain or loss from waiting"] = money(r["gain_loss"])
         done = raw.dropna(subset=["estimate_pct_of_actual"])
         done = done[done["status"] == "Zeroed"]
         if len(done):
             metrics["Average estimate vs actual"] = f"{done['estimate_pct_of_actual'].mean():,.1f}%"
         return ReportResult(
-            tables={"Grain carryover": table}, metrics=metrics, line_charts=charts, money_columns=money_cols,
-            notes="Estimated bushels are the Harvested account's balance at Dec 31. Bushels delivered after are the bushels moved from "
-                  "Harvested into the Delivered account after year-end, up to the day the leftover was zeroed (or the next harvest, or today "
-                  "if it has not been zeroed yet). Estimate % of actual above 100 means the yield monitor overstated what was delivered. "
-                  "Adjustment is the entry against the harvest income account that cleared what deliveries left in Harvested (negative if the "
-                  "estimate was high). Difference is delivered minus estimated. Invoiced after is the invoice bushels in the same window on the harvest income accounts or the Harvested, Contracted, Delivered and Priced accounts, as a cross-check. "
-                  "Value uses the bid nearest to Dec 31 from the GnuCash price list; the average invoiced price (invoice dollars divided by invoice bushels in the same window) and the value at it are shown for comparison.")
+            tables=tables, metrics=metrics, line_charts=charts, money_columns=money_cols,
+            notes="Carried over bushels are what stood at Dec 31: the Harvested, Contracted and Delivered stock-account balances, plus bushels on "
+                  "Priced-account invoices posted by Dec 31 and still unpaid that day (payments are dated, a part-paid invoice counts its unpaid share). "
+                  "The four are added as separate buckets, so grain that sits in two of them (delivered and also on a priced invoice) is counted twice. "
+                  "The Delivered balance is the account's whole balance at Dec 31, so if it is never reset it carries earlier years too. "
+                  "Harvested estimate check: Bushels delivered after are the bushels moved from Harvested into Delivered after year-end, up to the day the "
+                  "leftover was zeroed (or the next harvest, or today). Estimate % of actual above 100 means the estimate was high. Difference is delivered "
+                  "minus estimated. Adjustment is the entry against the harvest income account that cleared what deliveries left in Harvested. "
+                  "Invoiced after counts invoice bushels in the same window on the harvest income and Harvested, Contracted, Delivered and Priced accounts. "
+                  "Values use the bid nearest Dec 31 from the GnuCash price list. Gain or loss from waiting = bushels invoiced before the next harvest at their "
+                  "average price, plus anything not yet sold at the latest bid, minus the same bushels at the Dec 31 bid.")
 
     @register("Flexible lease calculator", category="Land and leases", roles=OWNER, params=[YEAR],
               description="Bonus rent owed to each landowner: a share of crop revenue above base rent, held "
